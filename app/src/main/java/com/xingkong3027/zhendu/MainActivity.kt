@@ -317,19 +317,13 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
         Box(Modifier.matchParentSize().clickable(
             interactionSource = null, indication = null, onClickLabel = tr("切换播放器控制栏", "Toggle player controls")
         ) { show = !show })
-        if (fullscreen) {
-            Surface(Modifier.align(Alignment.TopStart).padding(10.dp), shape = CircleShape,
-                color = Color(0xB3000000), contentColor = Color.White) {
-                GlyphButton(playGlyph, playLabel, togglePlay)
-            }
-            Surface(Modifier.align(Alignment.TopEnd).padding(10.dp), shape = CircleShape,
-                color = Color(0xB3000000), contentColor = Color.White) {
-                GlyphButton(Glyph.ExitFullscreen, tr("退出全屏", "Exit fullscreen"), toggleFull)
-            }
-        }
         AnimatedVisibility(visible = show || !playing, modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(tween(130)), exit = fadeOut(tween(170))) {
             Column(Modifier.fillMaxWidth().background(Color(0xC8000000)).padding(horizontal = 6.dp)) {
+                if (spec.trim && canMark) Text(
+                    "A ${clock(spec.startMs)} · B ${clock(spec.endMs)}",
+                    Modifier.padding(start = 10.dp, top = 6.dp), color = Color.White,
+                    style = MaterialTheme.typography.bodySmall)
                 val total = duration.coerceAtLeast(1)
                 Slider(value = dragging ?: (current.coerceIn(0, total) / total.toFloat()),
                     onValueChange = { dragging = it },
@@ -338,7 +332,9 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                         dragging = null
                     },
                     modifier = Modifier.fillMaxWidth().height(34.dp))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .padding(horizontal = if (fullscreen) 54.dp else 0.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
                     if (!fullscreen) GlyphButton(playGlyph, playLabel, togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)
                     Text(if (fullscreen) "$time / ${clock(duration)}" else time,
@@ -349,10 +345,16 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                     }
                     if (!fullscreen) GlyphButton(Glyph.Fullscreen, tr("全屏", "Fullscreen"), toggleFull)
                 }
-                if (spec.trim && canMark) Text(
-                    "A ${clock(spec.startMs)} · B ${clock(spec.endMs)}",
-                    Modifier.padding(start = 10.dp, bottom = 7.dp), color = Color.White,
-                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (fullscreen) {
+            Surface(Modifier.align(Alignment.BottomStart).padding(start = 6.dp), shape = CircleShape,
+                color = Color(0xB3000000), contentColor = Color.White) {
+                GlyphButton(playGlyph, playLabel, togglePlay)
+            }
+            Surface(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp), shape = CircleShape,
+                color = Color(0xB3000000), contentColor = Color.White) {
+                GlyphButton(Glyph.ExitFullscreen, tr("退出全屏", "Exit fullscreen"), toggleFull)
             }
         }
     }
