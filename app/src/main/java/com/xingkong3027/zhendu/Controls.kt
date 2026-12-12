@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
@@ -22,8 +23,7 @@ import kotlin.math.sin
 enum class Glyph { Settings, Play, Pause, Fullscreen, ExitFullscreen }
 
 @Composable
-fun GlyphButton(glyph: Glyph, label: String, action: () -> Unit) {
-    val ink = LocalContentColor.current
+fun GlyphButton(glyph: Glyph, label: String, ink: Color = LocalContentColor.current, action: () -> Unit) {
     IconButton(action, Modifier.semantics { contentDescription = label }) {
         Canvas(Modifier.size(24.dp)) {
             val u = size.width / 24f

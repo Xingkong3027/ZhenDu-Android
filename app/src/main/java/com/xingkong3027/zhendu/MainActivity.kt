@@ -332,7 +332,7 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                     },
                     modifier = Modifier.fillMaxWidth().height(34.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GlyphButton(playGlyph, playLabel, togglePlay)
+                    GlyphButton(playGlyph, playLabel, Color.White, togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)
                     Text(if (fullscreen) "$time / ${clock(duration)}" else time,
                         Modifier.weight(1f), maxLines = 1, color = Color.White, style = MaterialTheme.typography.bodySmall)
@@ -341,7 +341,8 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                         TextButton({ mark(false) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 B", "Set B")) }
                     }
                     GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
-                        if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"), toggleFull)
+                        if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"),
+                        Color.White, toggleFull)
                 }
             }
         }
