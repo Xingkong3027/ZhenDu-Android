@@ -23,7 +23,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -332,10 +331,8 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                         dragging = null
                     },
                     modifier = Modifier.fillMaxWidth().height(34.dp))
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .padding(horizontal = if (fullscreen) 54.dp else 0.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (!fullscreen) GlyphButton(playGlyph, playLabel, togglePlay)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    GlyphButton(playGlyph, playLabel, togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)
                     Text(if (fullscreen) "$time / ${clock(duration)}" else time,
                         Modifier.weight(1f), maxLines = 1, color = Color.White, style = MaterialTheme.typography.bodySmall)
@@ -343,18 +340,9 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                         TextButton({ mark(true) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 A", "Set A")) }
                         TextButton({ mark(false) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 B", "Set B")) }
                     }
-                    if (!fullscreen) GlyphButton(Glyph.Fullscreen, tr("全屏", "Fullscreen"), toggleFull)
+                    GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
+                        if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"), toggleFull)
                 }
-            }
-        }
-        if (fullscreen) {
-            Surface(Modifier.align(Alignment.BottomStart).padding(start = 6.dp), shape = CircleShape,
-                color = Color(0xB3000000), contentColor = Color.White) {
-                GlyphButton(playGlyph, playLabel, togglePlay)
-            }
-            Surface(Modifier.align(Alignment.BottomEnd).padding(end = 6.dp), shape = CircleShape,
-                color = Color(0xB3000000), contentColor = Color.White) {
-                GlyphButton(Glyph.ExitFullscreen, tr("退出全屏", "Exit fullscreen"), toggleFull)
             }
         }
     }
