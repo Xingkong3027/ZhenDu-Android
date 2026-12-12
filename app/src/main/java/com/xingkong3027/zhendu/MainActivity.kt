@@ -20,8 +20,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -299,11 +301,32 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
     LaunchedEffect(playing, show, dragging) {
         if (show && playing && dragging == null) { delay(4000); show = false }
     }
-    val en = LocalEnglish.current
+    val playLabel = if (playing) tr("暂停", "Pause") else tr("播放", "Play")
+    val playGlyph = if (playing) Glyph.Pause else Glyph.Play
+    val togglePlay = {
+        if (player.isPlaying) player.pause()
+        else {
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+            player.play()
+        }
+    }
     Box(modifier.background(Color.Black)) {
-        AndroidView(factory = { PlayerView(it).apply { useController = false; setOnClickListener { show = !show } } },
+        AndroidView(factory = { PlayerView(it).apply { useController = false } },
             onReset = null, update = { it.player = player },
             onRelease = { it.player = null }, modifier = Modifier.fillMaxSize())
+        Box(Modifier.matchParentSize().clickable(
+            interactionSource = null, indication = null, onClickLabel = tr("切换播放器控制栏", "Toggle player controls")
+        ) { show = !show })
+        if (fullscreen) {
+            Surface(Modifier.align(Alignment.TopStart).padding(10.dp), shape = CircleShape,
+                color = Color(0xB3000000), contentColor = Color.White) {
+                GlyphButton(playGlyph, playLabel, togglePlay)
+            }
+            Surface(Modifier.align(Alignment.TopEnd).padding(10.dp), shape = CircleShape,
+                color = Color(0xB3000000), contentColor = Color.White) {
+                GlyphButton(Glyph.ExitFullscreen, tr("退出全屏", "Exit fullscreen"), toggleFull)
+            }
+        }
         AnimatedVisibility(visible = show || !playing, modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(tween(130)), exit = fadeOut(tween(170))) {
             Column(Modifier.fillMaxWidth().background(Color(0xC8000000)).padding(horizontal = 6.dp)) {
@@ -316,11 +339,7 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                     },
                     modifier = Modifier.fillMaxWidth().height(34.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GlyphButton(if (playing) Glyph.Pause else Glyph.Play,
-                        if (playing) tr("暂停", "Pause") else tr("播放", "Play")) {
-                        if (player.isPlaying) player.pause()
-                        else { if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
-                    }
+                    if (!fullscreen) GlyphButton(playGlyph, playLabel, togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)
                     Text(if (fullscreen) "$time / ${clock(duration)}" else time,
                         Modifier.weight(1f), maxLines = 1, color = Color.White, style = MaterialTheme.typography.bodySmall)
@@ -328,8 +347,7 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                         TextButton({ mark(true) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 A", "Set A")) }
                         TextButton({ mark(false) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 B", "Set B")) }
                     }
-                    GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
-                        if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"), toggleFull)
+                    if (!fullscreen) GlyphButton(Glyph.Fullscreen, tr("全屏", "Fullscreen"), toggleFull)
                 }
                 if (spec.trim && canMark) Text(
                     "A ${clock(spec.startMs)} · B ${clock(spec.endMs)}",
