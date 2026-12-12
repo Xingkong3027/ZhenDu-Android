@@ -1,14 +1,9 @@
 package com.xingkong3027.zhendu
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -59,18 +54,4 @@ fun GlyphButton(glyph: Glyph, label: String, ink: Color = LocalContentColor.curr
             }
         }
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RoundSlider(value: Float, change: (Float) -> Unit, range: ClosedFloatingPointRange<Float>,
-                enabled: Boolean, steps: Int = 0) {
-    Slider(value = value, onValueChange = change, valueRange = range, steps = steps, enabled = enabled,
-        interactionSource = remember { MutableInteractionSource() }, thumb = { RoundThumb(enabled) })
-}
-
-@Composable
-fun RoundThumb(enabled: Boolean) {
-    val color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-    Box(Modifier.size(23.dp).background(color, CircleShape))
 }

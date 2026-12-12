@@ -2,7 +2,7 @@
 
 [English](README.en.md)
 
-手机测试版 0.3.0。最低 Android 10（API 29），目标和编译 SDK 为 Android 16（API 36）。当前 APK 支持 ARM64。
+手机测试版 0.3.1。最低 Android 10（API 29），目标和编译 SDK 为 Android 16（API 36）。当前 APK 支持 ARM64。 [下载 APK](https://github.com/Xingkong3027/ZhenDu-Android/releases)
 
 - 从系统相册、文件选择器或其他应用的「分享」「打开方式」接收一个视频。系统按选中项授权。
 - 播放器控制栏包含全屏和 A/B。横屏编辑时，预览在左，配置在右。
@@ -12,7 +12,7 @@
 - 关闭压缩保留原有视频码流。按段数、时长或大小分割均可在截取后进行。按大小分割默认启用保守校验，流复制超限会提示关键帧限制，不发布超限文件。
 - 导出到系统相册中的「帧渡」，完成后可预览、分享单段或全部。相册或外部播放器的播放能力取决于编码和容器。
 - 设置内可管理预设、切换跟随系统／简体中文／English，重启后保留。A/B 属于当前素材。
-- 播放器使用图标控制播放、暂停和全屏，播放时控制栏会快速淡出。设置滑块使用圆形拖柄，预设仍可滑动选择。「关于」显示版本和源码地址。
+- 播放器使用图标控制播放、暂停和全屏，播放时控制栏会快速淡出。设置滑块使用细竖线拖柄，包括编码预设和截取范围。「关于」显示版本和源码地址。
 
 ## 构建
 
@@ -28,5 +28,5 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 
 ## 第三方来源
 
-- Android FFmpeg 依赖固定为 `dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:7.1.7`。 [上游源码与构建说明](https://github.com/ffmpegkit-maintained/ffmpeg) · [发行记录](https://github.com/ffmpegkit-maintained/ffmpeg/releases)
+- Android FFmpeg 依赖固定为 `dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:7.1.7`。 [该版本对应源码与构建说明](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)
 - 播放使用 AndroidX Media3。Android FFmpeg 构建包含 GPL 编码库。应用源码采用 GPL-3.0-only，依赖各自的许可文件随库附带。公开分发时需同时准备对应源码及构建说明。

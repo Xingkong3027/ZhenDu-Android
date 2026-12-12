@@ -41,8 +41,8 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
                 update { it.copy(crf = value) }
                 true
             }
-            RoundSlider(spec.crf.coerceIn(range).toFloat(), { value -> update { it.copy(crf = value.roundToInt()) } },
-                range.first.toFloat()..range.last.toFloat(), enabled)
+            Slider(spec.crf.coerceIn(range).toFloat(), { value -> update { it.copy(crf = value.roundToInt()) } },
+                valueRange = range.first.toFloat()..range.last.toFloat(), enabled = enabled)
             Text("${range.first}–${range.last} · " + tr("CRF 越小，画质越高", "Lower CRF gives higher quality"),
                 style = MaterialTheme.typography.bodySmall)
             if (spec.crf !in range) Text(tr("已使用输入值，超出滑块范围。", "Using the entered value outside the slider range."),
@@ -142,8 +142,7 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
                         player.pause()
                         player.seekTo((if (start != spec.startMs) start else end).coerceAtMost(source.duration - 1))
                     }
-                }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled,
-                startThumb = { RoundThumb(enabled) }, endThumb = { RoundThumb(enabled) })
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled)
             NumberRow(tr("A 点（秒）", "A (seconds)"), compact(spec.startMs / 1000.0), "0 ≤ A < B", enabled) { raw ->
                 parseSeconds(raw)?.takeIf { it in 0 until spec.endMs }?.let { value -> update { it.copy(startMs = value) }; true } ?: false
             }
@@ -284,8 +283,8 @@ private fun InlineNumber(label: String, value: String, placeholder: String, enab
 
 @Composable
 private fun IndexSlider(index: Int, size: Int, enabled: Boolean, change: (Int) -> Unit) {
-    RoundSlider(index.toFloat().coerceAtLeast(0f), { change(it.roundToInt().coerceIn(0, size - 1)) },
-        0f..(size - 1).toFloat(), enabled, steps = size - 2)
+    Slider(index.toFloat().coerceAtLeast(0f), { change(it.roundToInt().coerceIn(0, size - 1)) },
+        valueRange = 0f..(size - 1).toFloat(), enabled = enabled, steps = size - 2)
 }
 
 @Composable
