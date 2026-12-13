@@ -31,9 +31,13 @@ data class ExportSpec(
     val audio: Audio = Audio.Copy,
     val audioKbps: Int = 128,
     val container: Container = Container.Auto,
+    val copySubtitles: Boolean = true,
     val trim: Boolean = false,
     val startMs: Long = 0,
     val endMs: Long = 0,
+    val preciseTrim: Boolean = false,
+    val allowTrimReencode: Boolean = false,
+    val throughEnd: Boolean = true,
     val split: Boolean = false,
     val splitMode: SplitMode = SplitMode.Count,
     val count: Int = 2,
@@ -43,6 +47,7 @@ data class ExportSpec(
 ) {
     fun summary(en: Boolean): String = buildList {
         add(if (compress) choose(en, "${codec.title} 重编码 · CRF $crf", "${codec.title} re-encode · CRF $crf")
+            else if (trim && preciseTrim) choose(en, "精确截取 · 按需编码", "Precise trim · encode as needed")
             else if (audio == Audio.Encode) choose(en, "视频流复制", "Video stream copy")
             else choose(en, "视频流复制 · 无重新编码", "Video stream copy · no re-encoding"))
         if (audio == Audio.Remove) add(choose(en, "移除音频", "Remove audio"))
@@ -76,8 +81,22 @@ fun choose(english: Boolean, zh: String, en: String) = if (english) en else zh
 data class VideoProbe(
     val streamIndex: Int, val duration: Double, val fps: Double, val width: Int, val height: Int,
     val startTime: Double = 0.0, val videoCodec: String = "", val audioIndices: Set<Int> = emptySet(),
-    val videoDuration: Double = duration, val colorSpace: String = ""
-)
+    val videoDuration: Double = duration, val colorSpace: String = "", val pixelFormat: String = "",
+    val timeBase: String = "", val nalLength: Int = 0, val fieldOrder: String = "",
+    val transfer: String = "", val aspectRatio: String = "", val rotation: Int = 0,
+    val subtitles: Map<Int, String> = emptyMap()
+) {
+    fun compatibleSubtitles(extension: String): Set<Int> {
+        val codecs = when (extension) {
+            "mp4", "m4v", "mov" -> setOf("mov_text")
+            "mkv" -> setOf("subrip", "srt", "text", "ass", "ssa", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle")
+            "webm" -> setOf("webvtt")
+            "ts", "mts", "m2ts" -> setOf("dvb_subtitle", "dvb_teletext")
+            else -> emptySet()
+        }
+        return subtitles.filterValues { it in codecs }.keys
+    }
+}
 
 data class FfmpegPlan(val arguments: List<String>, val duration: Double) {
     companion object {
@@ -85,7 +104,7 @@ data class FfmpegPlan(val arguments: List<String>, val duration: Double) {
 
         fun create(input: String, output: File, source: VideoProbe, spec: ExportSpec, sizeCuts: List<Double>? = null,
                    fileLimit: Long? = null, endLimit: Double? = null, fastStart: Boolean = true,
-                   encodeBeforeSplit: Boolean = false): FfmpegPlan {
+                   encodeBeforeSplit: Boolean = false, videoTag: String? = null): FfmpegPlan {
             val start = if (spec.trim) spec.startMs / 1000.0 else 0.0
             val end = endLimit ?: if (spec.trim) minOf(spec.endMs / 1000.0, source.duration) else source.duration
             val length = end - start
@@ -104,6 +123,7 @@ data class FfmpegPlan(val arguments: List<String>, val duration: Double) {
                 if (start > 0) addAll(listOf("-ss", decimal(start)))
                 addAll(listOf("-i", input, "-map", "0:${source.streamIndex}"))
                 if (spec.audio != Audio.Remove) addAll(listOf("-map", "0:a?"))
+                if (spec.copySubtitles) addAll(subtitleCopyArgs(source.compatibleSubtitles(extension), 0))
                 addAll(listOf("-map_metadata", "0", "-map_chapters", if (spec.trim || spec.split) "-1" else "0"))
                 if (spec.compress) {
                     val speed = presets.indexOf(spec.preset).coerceAtLeast(0)
@@ -141,6 +161,7 @@ data class FfmpegPlan(val arguments: List<String>, val duration: Double) {
                     }
                     if (spec.fps > 0) addAll(listOf("-r", decimal(spec.fps)))
                 } else addAll(listOf("-c:v", "copy"))
+                if (videoTag != null && extension in setOf("mp4", "mov", "m4v")) addAll(listOf("-tag:v", videoTag))
                 addAll(when (spec.audio) {
                     Audio.Copy -> listOf("-c:a", "copy")
                     Audio.Encode -> listOf("-c:a", if (extension == "webm") "libopus" else "aac", "-b:a", "${spec.audioKbps}k")
@@ -181,6 +202,25 @@ data class FfmpegPlan(val arguments: List<String>, val duration: Double) {
     }
 }
 
+internal fun subtitleCopyArgs(streams: Set<Int>, input: Int): List<String> = buildList {
+    if (streams.isEmpty()) return@buildList
+    streams.forEach { addAll(listOf("-map", "$input:$it")) }
+    addAll(listOf("-c:s", "copy"))
+}
+
+internal fun exportProgress(elapsedMs: Double, durationMs: Double): Long {
+    if (!elapsedMs.isFinite() || !durationMs.isFinite() || durationMs <= 0 || elapsedMs >= durationMs) return -1
+    return (100 * elapsedMs.coerceAtLeast(0.0) / durationMs).toLong()
+}
+
+internal fun subtitleWindow(start: Double, length: Double): String {
+    val a = decimal(start, 9)
+    val b = decimal(start + length, 9)
+    return "noise=amount=0:drop=lte((pts+duration)*tb\\,$a)+gte(pts*tb\\,$b)," +
+        "setts=pts=max(PTS-$a/TB\\,0):dts=max(DTS-$a/TB\\,0):" +
+        "duration=min(PTS+DURATION\\,$b/TB)-max(PTS\\,$a/TB)"
+}
+
 fun sizeThreshold(bytes: Long, safe: Boolean): Long = (bytes * when {
     !safe -> 0.99
     bytes < 8L * 1048576 -> 0.70
@@ -206,7 +246,7 @@ fun keyframeCuts(lines: Sequence<String>, source: VideoProbe, target: Long, safe
         check()
         val fields = packetFields(line)
         val index = fields["stream_index"]?.toIntOrNull() ?: continue
-        if (index != source.streamIndex && index !in source.audioIndices) continue
+        if (index != source.streamIndex && index !in source.audioIndices && index !in source.subtitles) continue
         total += fields["size"]?.toLongOrNull() ?: 0
         val pts = (fields["pts_time"]?.toDoubleOrNull() ?: fields["dts_time"]?.toDoubleOrNull())
             ?.minus(source.startTime)

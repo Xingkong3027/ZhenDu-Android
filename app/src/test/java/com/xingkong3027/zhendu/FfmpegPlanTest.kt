@@ -5,7 +5,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FfmpegPlanTest {
+    @Test fun progressTracksMediaTimeAndLeavesFinalizationIndeterminate() {
+        assertEquals(25L, exportProgress(2500.0, 10000.0))
+        assertEquals(80L, exportProgress(8000.0, 10000.0))
+        assertEquals(-1L, exportProgress(10000.0, 10000.0))
+        assertEquals(-1L, exportProgress(12100.0, 10000.0))
+        assertEquals(-1L, exportProgress(500.0, 0.0))
+    }
     private val source = VideoProbe(2, 18.0, 30.0, 640, 360)
+
+    @Test fun copiesOnlySubtitleTracksCompatibleWithTheOutput() {
+        val media = source.copy(subtitles = mapOf(3 to "mov_text", 4 to "subrip", 5 to "webvtt"))
+        val spec = ExportSpec()
+        assertTrue(spec.copySubtitles)
+        val mp4 = FfmpegPlan.create("input.mp4", File("result.mp4"), media, spec).arguments
+        assertTrue(mp4.containsAll(listOf("0:3", "-c:s")))
+        assertFalse(mp4.any { it in setOf("0:4", "0:5") })
+        val mkv = FfmpegPlan.create("input.mp4", File("result.mkv"), media, spec.copy(split = true)).arguments
+        assertTrue(mkv.containsAll(listOf("0:4", "0:5", "-c:s", "-segment_times")))
+        assertFalse(mkv.contains("0:3"))
+        val disabled = FfmpegPlan.create("input.mp4", File("result.mp4"), media, spec.copy(copySubtitles = false)).arguments
+        assertFalse(disabled.any { it in setOf("0:3", "-c:s") })
+    }
 
     @Test fun copyTrimAndSplitPreservesTracksAndUsesTrimmedLength() {
         val plan = FfmpegPlan.create("source with spaces.mp4", File("part%03d.mp4"), source,

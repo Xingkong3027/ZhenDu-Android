@@ -20,8 +20,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,7 +34,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,7 +52,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -66,18 +77,15 @@ val LocalEnglish = compositionLocalOf { false }
 @Composable fun tr(zh: String, en: String) = choose(LocalEnglish.current, zh, en)
 
 class MainActivity : ComponentActivity() {
-    private var incoming by mutableStateOf<Uri?>(null)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) incoming = videoUri(intent)
+        if (savedInstanceState == null) receiveVideos(intent)
         setContent {
             val editor = viewModel<VideoEditor>()
             val language = editor.language
             val system = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language
             val english = language == Language.English || language == Language.Auto && system != "zh"
-            LaunchedEffect(incoming) { incoming?.let { incoming = null; editor.accept(it) } }
             CompositionLocalProvider(LocalEnglish provides english) {
                 MaterialTheme(colorScheme = colors) { EditorScreen(editor) }
             }
@@ -87,20 +95,22 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        incoming = videoUri(intent)
+        receiveVideos(intent)
     }
 
     @Suppress("DEPRECATION")
-    private fun videoUri(intent: Intent): Uri? {
-        val uri = when (intent.action) {
-            Intent.ACTION_VIEW -> intent.data
-            Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-            else -> null
-        }
-        return uri?.takeIf { it.scheme == "content" && intent.type?.startsWith("video/") == true }?.also {
-            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        }
+    private fun receiveVideos(intent: Intent) {
+        if (intent.type?.startsWith("video/") != true) return
+        val uris = buildList {
+            when (intent.action) {
+                Intent.ACTION_VIEW -> intent.data?.let(::add)
+                Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let(::add)
+                Intent.ACTION_SEND_MULTIPLE -> addAll(intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty())
+                else -> return
+            }
+            intent.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let(::add) }
+        }.filter { it.scheme == "content" }.distinct()
+        if (uris.isNotEmpty()) androidx.lifecycle.ViewModelProvider(this)[VideoEditor::class.java].accept(uris)
     }
 }
 
@@ -109,22 +119,46 @@ class MainActivity : ComponentActivity() {
 private fun EditorScreen(editor: VideoEditor) {
     val activity = LocalContext.current as ComponentActivity
     val en = LocalEnglish.current
-    fun import(uri: Uri?) {
-        uri ?: return
-        runCatching { activity.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        editor.accept(uri)
-    }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia(), ::import)
-    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::import)
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), editor::accept)
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), editor::accept)
+    val openGallery = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+    val openFiles = { files.launch(arrayOf("video/*")) }
     val source = editor.source
     val spec = editor.spec
-    val editable = !editor.exporting && !editor.loading
+    val editable = !editor.loading && source != null
     var page by rememberSaveable { mutableIntStateOf(0) }
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var playerResult by remember { mutableStateOf<Output?>(null) }
     var playerOwner by remember { mutableStateOf<Uri?>(null) }
     var savedOrientation by remember { mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var confirmReset by rememberSaveable { mutableStateOf(false) }
+    var settingsRevision by rememberSaveable { mutableIntStateOf(0) }
+    var taskScreen by rememberSaveable { mutableStateOf(false) }
+    var taskTab by rememberSaveable { mutableIntStateOf(0) }
+    var detailId by rememberSaveable { mutableStateOf<String?>(null) }
+    var partsId by rememberSaveable { mutableStateOf<String?>(null) }
+    val hasRunning = editor.runningJobs.isNotEmpty()
+    LaunchedEffect(hasRunning, taskScreen) {
+        if (taskScreen && !hasRunning && taskTab == TaskTab.Processing.ordinal && editor.history.isNotEmpty()) {
+            taskTab = TaskTab.History.ordinal
+        }
+    }
+    fun openTasks(tab: TaskTab) {
+        taskTab = tab.ordinal
+        taskScreen = true
+    }
+    fun backFromTasks() {
+        when {
+            detailId != null -> detailId = null
+            partsId != null -> partsId = null
+            else -> taskScreen = false
+        }
+    }
+    fun submit() {
+        editor.export()
+        openTasks(TaskTab.Processing)
+    }
     val scroll = rememberScrollState()
     val player = remember(activity) { ExoPlayer.Builder(activity).build() }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -134,13 +168,21 @@ private fun EditorScreen(editor: VideoEditor) {
         onDispose { lifecycle.removeObserver(observer); player.release() }
     }
     val previewUri = playerResult?.uri ?: source?.uri
-    LaunchedEffect(previewUri) {
+    val showPlayer = fullscreen || !taskScreen && !settings
+    LaunchedEffect(previewUri, showPlayer) {
         if (playerOwner != previewUri) {
             playerOwner = previewUri
             player.pause()
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
             if (previewUri == null) player.clearMediaItems()
-            else { player.setMediaItem(MediaItem.fromUri(previewUri)); player.prepare() }
+            else {
+                player.setMediaItem(MediaItem.fromUri(previewUri))
+                player.prepare()
+                if (playerResult != null && showPlayer) player.play()
+            }
         }
+        if (!showPlayer) player.pause()
     }
     LaunchedEffect(editor.exporting) { if (editor.exporting) player.pause() }
     DisposableEffect(editor.exporting) {
@@ -160,7 +202,7 @@ private fun EditorScreen(editor: VideoEditor) {
         playerResult = null
         activity.requestedOrientation = savedOrientation
     }
-    BackHandler(fullscreen) { closeFull() }
+    BackHandler(fullscreen || taskScreen) { if (fullscreen) closeFull() else backFromTasks() }
     DisposableEffect(fullscreen) {
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         if (fullscreen) {
@@ -192,18 +234,40 @@ private fun EditorScreen(editor: VideoEditor) {
             true, { closeFull() }, ::mark, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout))
         return
     }
+    if (taskScreen) {
+        TaskScreen(editor, TaskTab.entries[taskTab], { taskTab = it.ordinal },
+            editor.jobs.firstOrNull { it.id == detailId }, editor.jobs.firstOrNull { it.id == partsId },
+            ::backFromTasks, { editor.select(it); taskScreen = false }, { detailId = it }, { partsId = it },
+            { openFull(it) }, ::share, openGallery, openFiles)
+        return
+    }
     if (settings) PreferencesDialog(editor, { settings = false })
-    if (editor.completion && editor.outputs.isNotEmpty()) {
-        CompletionDialog(editor, editor::dismissCompletion, { openFull(it) }, ::share)
+    if (confirmReset) {
+        ConfirmListAction(tr("重置处理参数", "Reset processing settings"),
+            tr("将全部待处理视频的压缩、截取和分割参数恢复默认。", "Restore default compression, trim, and split settings for all pending videos."),
+            tr("重置", "Reset"), { confirmReset = false }) {
+            editor.resetDraftSpecs()
+            settingsRevision++
+            page = 0
+            confirmReset = false
+        }
     }
 
     Scaffold(
         topBar = {
-            Surface {
+            Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().displayCutoutPadding().padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("帧渡", "ZhenDu"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    GlyphButton(Glyph.Settings, tr("设置", "Settings")) { settings = true }
+                    Row {
+                        GlyphButton(Glyph.Reset, tr("重置处理参数", "Reset processing settings"),
+                            enabled = editable) { confirmReset = true }
+                        GlyphButton(Glyph.Tasks, tr("任务列表", "Tasks")) {
+                            openTasks(if (editor.runningJobs.isNotEmpty()) TaskTab.Processing
+                                else if (editor.drafts.isNotEmpty()) TaskTab.Pending else TaskTab.History)
+                        }
+                        GlyphButton(Glyph.Settings, tr("设置", "Settings")) { settings = true }
+                    }
                 }
             }
         }
@@ -213,12 +277,47 @@ private fun EditorScreen(editor: VideoEditor) {
         ) {
             val wide = maxWidth >= 560.dp && maxWidth > maxHeight
             val pickerRow: @Composable () -> Unit = {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton({ picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) },
-                        Modifier.weight(1f).heightIn(min = 48.dp), enabled = editable) { Text(tr("从相册选", "Gallery")) }
-                    OutlinedButton({ files.launch(arrayOf("video/*")) }, Modifier.weight(1f).heightIn(min = 48.dp),
-                        enabled = editable) { Text(tr("从文件选", "Files")) }
+                if (editor.drafts.size > 1) {
+                    var menu by remember { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box {
+                            FilledTonalIconButton({ menu = true }, Modifier.semantics {
+                                contentDescription = choose(en, "添加视频", "Add videos")
+                            }) { ControlIcon(Glyph.Add) }
+                            DropdownMenu(menu, { menu = false }) {
+                                DropdownMenuItem(text = { Text(tr("显示完整列表", "Show full list")) },
+                                    onClick = { menu = false; openTasks(TaskTab.Pending) })
+                                DropdownMenuItem(text = { Text(tr("从相册导入", "Import from gallery")) },
+                                    onClick = { menu = false; openGallery() }, enabled = !editor.loading)
+                                DropdownMenuItem(text = { Text(tr("从文件导入", "Import from files")) },
+                                    onClick = { menu = false; openFiles() }, enabled = !editor.loading)
+                            }
+                        }
+                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            items(editor.drafts, key = VideoJob::id) { job ->
+                                val label: @Composable () -> Unit = {
+                                    Text(job.source.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                val width = Modifier.widthIn(max = 152.dp)
+                                val padding = PaddingValues(horizontal = 13.dp)
+                                if (job.id == editor.activeId) FilledTonalButton({ editor.select(job.id) }, width,
+                                    contentPadding = padding, content = { label() })
+                                else OutlinedButton({ editor.select(job.id) }, width,
+                                    contentPadding = padding, content = { label() })
+                            }
+                        }
+                    }
+                } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(openGallery, Modifier.weight(1f).heightIn(min = 48.dp), enabled = !editor.loading) {
+                        Text(tr("从相册选", "Gallery"))
+                    }
+                    OutlinedButton(openFiles, Modifier.weight(1f).heightIn(min = 48.dp), enabled = !editor.loading) {
+                        Text(tr("从文件选", "Files"))
+                    }
                 }
+                if (editor.importMessage.isNotBlank()) Text(editor.importMessage, style = MaterialTheme.typography.bodySmall)
             }
             if (source == null) {
                 Column(Modifier.align(Alignment.TopCenter).widthIn(max = 560.dp).fillMaxWidth().padding(16.dp),
@@ -226,8 +325,14 @@ private fun EditorScreen(editor: VideoEditor) {
                     pickerRow()
                     SettingsCard {
                         Text(tr("压缩、截取和分割视频", "Compress, trim and split videos"), style = MaterialTheme.typography.titleLarge)
-                        Text(editor.status.ifBlank { choose(en, "选择一个视频开始处理。", "Select a video to begin.") })
+                        Text(tr("选择视频开始处理。", "Select videos to begin."))
+                        if (editor.runningJobs.isNotEmpty()) TextButton({ openTasks(TaskTab.Processing) }) {
+                            Text(tr("查看正在处理的任务", "View processing tasks"))
+                        } else if (editor.history.isNotEmpty()) TextButton({ openTasks(TaskTab.History) }) {
+                            Text(tr("查看处理结果", "View results"))
+                        }
                     }
+                    HomeTip()
                 }
             } else {
                 val header: @Composable () -> Unit = {
@@ -246,26 +351,31 @@ private fun EditorScreen(editor: VideoEditor) {
                     }
                 }
                 val controls: @Composable () -> Unit = {
-                    when (page) {
+                    if (editor.drafts.size > 1) {
+                        val section = EditSection.entries[page]
+                        val names = listOf(tr("同步压缩参数", "Sync compression"), tr("同步截取参数", "Sync trim"),
+                            tr("同步分割参数", "Sync splitting"))
+                        OutlinedButton({ editor.sync(section) }, Modifier.fillMaxWidth(),
+                            enabled = editable && editor.drafts.any { it.id != editor.activeId && it.selected }) {
+                            Text(names[page])
+                        }
+                    }
+                    key(editor.activeId, page, settingsRevision) { when (page) {
                         0 -> CompressionPage(source, editor, editable)
                         1 -> TrimPage(source, spec, editable, player, editor::update, ::mark)
                         2 -> SplitPage(spec, editable, editor::update)
-                    }
-                    if (editor.outputs.isNotEmpty()) TextButton({ editor.completion = true }) {
-                        Text(tr("查看导出结果", "View export results"))
-                    }
+                    } }
                 }
                 if (wide) {
                     Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            pickerRow()
-                            header()
                             preview(Modifier.weight(1f).fillMaxWidth())
+                            header()
                         }
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             tabs()
-                            Column(Modifier.weight(1f).verticalScroll(scroll).padding(vertical = 6.dp)) { controls() }
-                            ExportBar(editor, editable)
+                            Column(Modifier.weight(1f).verticalScroll(scroll).padding(vertical = 6.dp)) { pickerRow(); controls() }
+                            ExportBar(editor, editable, ::submit)
                         }
                     }
                 } else {
@@ -278,7 +388,7 @@ private fun EditorScreen(editor: VideoEditor) {
                             tabs()
                             controls()
                         }
-                        ExportBar(editor, editable)
+                        ExportBar(editor, editable, ::submit)
                     }
                 }
             }
@@ -294,8 +404,46 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
     var playing by remember(player) { mutableStateOf(player.isPlaying) }
     var show by remember { mutableStateOf(true) }
     var dragging by remember { mutableStateOf<Float?>(null) }
+    var controlsHeight by remember { mutableIntStateOf(0) }
+    var normalSpeed by remember(player) { mutableStateOf<PlaybackParameters?>(null) }
+    var tracks by remember(player) { mutableStateOf(player.currentTracks) }
+    val endBoost = {
+        normalSpeed?.let {
+            normalSpeed = null
+            player.playbackParameters = it
+        }
+        Unit
+    }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onTracksChanged(value: Tracks) { tracks = value }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { endBoost() }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) endBoost()
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            endBoost()
+            player.removeListener(listener)
+        }
+    }
+    val selectableText = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT && it.isSupported }
+    val captionsOn = selectableText.any { it.isSelected }
+    val toggleCaptions = {
+        val parameters = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, captionsOn)
+        if (!captionsOn) {
+            selectableText.firstOrNull()?.let { group ->
+                val index = (0 until group.length).firstOrNull(group::isTrackSupported)
+                if (index != null) parameters.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+            }
+        }
+        player.trackSelectionParameters = parameters.build()
+    }
     LaunchedEffect(player) {
-        while (true) { current = player.currentPosition; playing = player.isPlaying; delay(160) }
+        while (true) { current = player.currentPosition; delay(160) }
     }
     LaunchedEffect(playing, show, dragging) {
         if (show && playing && dragging == null) { delay(4000); show = false }
@@ -309,16 +457,46 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
             player.play()
         }
     }
-    Box(modifier.background(Color.Black)) {
+    val currentTogglePlay by rememberUpdatedState(togglePlay)
+    val gestureLabel = tr("切换播放器控制栏", "Toggle player controls")
+    BoxWithConstraints(modifier.background(Color.Black)) {
+        val useFullMarkerLabels = fullscreen || maxWidth >= 360.dp
+        val controlsVisible = show || !playing
         AndroidView(factory = { PlayerView(it).apply { useController = false } },
-            onReset = null, update = { it.player = player },
+            onReset = null, update = { view ->
+                view.player = player
+                val subtitleView = view.subtitleView
+                val height = (subtitleView?.height ?: 0).takeIf { it > 0 } ?: constraints.maxHeight
+                val spacing = if (controlsVisible && height > 0) (controlsHeight.toFloat() / height + 0.055f)
+                    .coerceIn(0.08f, 0.65f) else 0.08f
+                subtitleView?.setBottomPaddingFraction(spacing)
+            },
             onRelease = { it.player = null }, modifier = Modifier.fillMaxSize())
-        Box(Modifier.matchParentSize().clickable(
-            interactionSource = null, indication = null, onClickLabel = tr("切换播放器控制栏", "Toggle player controls")
-        ) { show = !show })
-        AnimatedVisibility(visible = show || !playing, modifier = Modifier.align(Alignment.BottomCenter),
+        Box(Modifier.matchParentSize().semantics {
+            onClick(gestureLabel) { show = !show; true }
+        }.pointerInput(player) {
+            detectTapGestures(
+                onPress = { try { tryAwaitRelease() } finally { endBoost() } },
+                onTap = { show = !show },
+                onDoubleTap = { currentTogglePlay(); show = true },
+                onLongPress = { point ->
+                    val edge = minOf(size.width * 0.22f, 84.dp.toPx())
+                    if ((point.x <= edge || point.x >= size.width - edge) &&
+                        player.isPlaying && normalSpeed == null) {
+                        normalSpeed = player.playbackParameters
+                        player.setPlaybackSpeed(2f)
+                    }
+                }
+            )
+        })
+        if (normalSpeed != null) Surface(Modifier.align(Alignment.TopCenter).padding(12.dp),
+            shape = RoundedCornerShape(16.dp), color = Color(0xC8000000), contentColor = Color.White) {
+            Text("2×", Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
+        }
+        AnimatedVisibility(visible = controlsVisible, modifier = Modifier.align(Alignment.BottomCenter),
             enter = fadeIn(tween(130)), exit = fadeOut(tween(170))) {
-            Column(Modifier.fillMaxWidth().background(Color(0xC8000000)).padding(horizontal = 6.dp)) {
+            Column(Modifier.fillMaxWidth().onSizeChanged { controlsHeight = it.height }
+                .background(Color(0xC8000000)).padding(horizontal = 6.dp)) {
                 if (spec.trim && canMark) Text(
                     "A ${clock(spec.startMs)} · B ${clock(spec.endMs)}",
                     Modifier.padding(start = 10.dp, top = 6.dp), color = Color.White,
@@ -332,17 +510,26 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                     },
                     modifier = Modifier.fillMaxWidth().height(34.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GlyphButton(playGlyph, playLabel, Color.White, togglePlay)
+                    GlyphButton(playGlyph, playLabel, Color.White, action = togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)
                     Text(if (fullscreen) "$time / ${clock(duration)}" else time,
                         Modifier.weight(1f), maxLines = 1, color = Color.White, style = MaterialTheme.typography.bodySmall)
                     if (canMark) {
-                        TextButton({ mark(true) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 A", "Set A")) }
-                        TextButton({ mark(false) }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text(tr("设 B", "Set B")) }
+                        TextButton({ mark(true) }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                            Text(if (useFullMarkerLabels) tr("设 A", "Set A") else "A")
+                        }
+                        TextButton({ mark(false) }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                            Text(if (useFullMarkerLabels) tr("设 B", "Set B") else "B")
+                        }
+                    }
+                    if (selectableText.isNotEmpty()) {
+                        GlyphButton(if (captionsOn) Glyph.Captions else Glyph.CaptionsOff,
+                            if (captionsOn) tr("隐藏字幕", "Hide subtitles") else tr("显示字幕", "Show subtitles"),
+                            Color.White, action = toggleCaptions)
                     }
                     GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
                         if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"),
-                        Color.White, toggleFull)
+                        Color.White, action = toggleFull)
                 }
             }
         }
@@ -350,46 +537,22 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
 }
 
 @Composable
-private fun ExportBar(editor: VideoEditor, editable: Boolean) {
+private fun ExportBar(editor: VideoEditor, editable: Boolean, submit: () -> Unit) {
     Surface(tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(editor.spec.summary(LocalEnglish.current), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-            if (editor.status.isNotBlank() && !editor.completion) Text(editor.status,
-                style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            if (editor.exporting) {
-                val progress = editor.progress
-                if (progress == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                else LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
-                OutlinedButton(editor::cancel, Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    enabled = !editor.cancelling) { Text(tr("取消", "Cancel")) }
-            } else Button(editor::export, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = editable) {
-                Text(tr("导出并保存到相册", "Export to gallery"))
+            val count = editor.drafts.count { it.selected }
+            Button(submit, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = editable && count > 0) {
+                Text(if (editor.drafts.size <= 1) tr("导出并保存到相册", "Export to gallery")
+                    else tr("导出已选 ($count)", "Export selected ($count)"))
+            }
+            if (editor.runningJobs.isNotEmpty()) {
+                Text(tr("正在处理 ${editor.runningJobs.size} 个视频 · 请保持帧渡在前台并勿锁屏",
+                    "Processing ${editor.runningJobs.size} videos · Keep ZhenDu open and the screen on"),
+                    style = MaterialTheme.typography.bodySmall)
             }
         }
     }
-}
-
-@Composable
-private fun CompletionDialog(editor: VideoEditor, close: () -> Unit, preview: (Output) -> Unit, share: (List<Output>) -> Unit) {
-    AlertDialog(onDismissRequest = close, title = { Text(tr("导出完成", "Export complete")) },
-        text = {
-            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(tr("相册「帧渡」", "Saved to the ZhenDu album") + " · ${formatBytes(editor.outputs.sumOf { it.bytes })}")
-                if (editor.warning.isNotBlank()) Text(editor.warning, color = MaterialTheme.colorScheme.error)
-                editor.outputs.forEach { output ->
-                    HorizontalDivider()
-                    Text(output.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${clock(output.durationMs)} · ${formatBytes(output.bytes)}", style = MaterialTheme.typography.bodySmall)
-                    Row {
-                        TextButton({ preview(output) }) { Text(tr("预览", "Preview")) }
-                        TextButton({ share(listOf(output)) }) { Text(tr("分享", "Share")) }
-                    }
-                }
-            }
-        }, confirmButton = { TextButton({ share(editor.outputs) }) {
-            Text(if (editor.outputs.size > 1) tr("分享全部", "Share all") else tr("分享", "Share"))
-        } }, dismissButton = { TextButton(close) { Text(tr("完成", "Done")) } })
 }
 
 fun clock(millis: Long): String {

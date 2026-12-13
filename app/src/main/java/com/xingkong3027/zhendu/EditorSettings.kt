@@ -50,15 +50,16 @@ class EditorSettings(context: Context) {
 }
 
 // A/B belongs to the source being edited, not to a reusable preset.
-private fun ExportSpec.toJson() = JSONObject()
+internal fun ExportSpec.toJson() = JSONObject()
     .put("compress", compress).put("codec", codec.name).put("crf", crf).put("preset", preset)
     .put("edge", longEdge).put("width", width).put("height", height).put("fps", fps)
     .put("customFps", customFps).put("color", color.name).put("audio", audio.name)
-    .put("audioKbps", audioKbps).put("container", container.name)
+    .put("audioKbps", audioKbps).put("container", container.name).put("copySubtitles", copySubtitles)
+    .put("preciseTrim", preciseTrim).put("allowTrimReencode", allowTrimReencode)
     .put("split", split).put("splitMode", splitMode.name).put("count", count)
     .put("segmentMs", segmentMs).put("sizeMiB", sizeMiB).put("sizeSafe", sizeSafe)
 
-private fun JSONObject.asSpec(): ExportSpec {
+internal fun JSONObject.asSpec(): ExportSpec {
     val codec = readEnum(optString("codec"), Codec.H264)
     return ExportSpec(
         compress = optBoolean("compress", true), codec = codec, crf = optInt("crf", 23).coerceIn(0, codec.maxCrf),
@@ -67,10 +68,12 @@ private fun JSONObject.asSpec(): ExportSpec {
         width = optInt("width"), height = optInt("height"), fps = optDouble("fps", 0.0),
         customFps = optBoolean("customFps"), color = readEnum(optString("color"), ColorRange.Source),
         audio = readEnum(optString("audio"), Audio.Copy), audioKbps = optInt("audioKbps", 128),
-        container = readEnum(optString("container"), Container.Auto), split = optBoolean("split"),
+        container = readEnum(optString("container"), Container.Auto), copySubtitles = optBoolean("copySubtitles", true),
+        split = optBoolean("split"),
         splitMode = readEnum(optString("splitMode"), SplitMode.Count), count = optInt("count", 2),
         segmentMs = optLong("segmentMs", 30_000), sizeMiB = optDouble("sizeMiB", 100.0),
-        sizeSafe = optBoolean("sizeSafe", true)
+        sizeSafe = optBoolean("sizeSafe", true), preciseTrim = optBoolean("preciseTrim"),
+        allowTrimReencode = optBoolean("allowTrimReencode")
     )
 }
 

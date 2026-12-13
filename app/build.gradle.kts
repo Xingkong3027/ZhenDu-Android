@@ -10,8 +10,8 @@ android {
         applicationId = "com.xingkong3027.zhendu"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 8
+        versionName = "0.4.3"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

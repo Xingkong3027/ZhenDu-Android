@@ -2,12 +2,18 @@ package com.xingkong3027.zhendu
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.ContentUris
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Environment
+import android.os.CancellationSignal
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.Size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,22 +23,28 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
+import com.arthenica.ffmpegkit.SessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.channels.Channel
 import java.io.File
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.UUID
 import kotlin.math.roundToLong
 
-data class Source(val uri: Uri, val name: String, val duration: Long, val width: Int, val height: Int, val bytes: Long?, val fps: Double)
+data class Source(val uri: Uri, val name: String, val duration: Long, val width: Int, val height: Int, val bytes: Long?,
+                  val fps: Double, val location: String = "", val dateMs: Long = 0, val dateTaken: Boolean = false,
+                  val origin: Uri = uri)
 data class Output(val uri: Uri, val name: String, val bytes: Long, val durationMs: Long, val mime: String)
 
-class VideoEditor(private val app: Application) : AndroidViewModel(app) {
+class VideoEditor @JvmOverloads constructor(private val app: Application, queueFilename: String = "video-jobs.json") : AndroidViewModel(app) {
     val settings = EditorSettings(app)
     var language by mutableStateOf(settings.language)
         private set
@@ -44,7 +56,6 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
     var completion by mutableStateOf(false)
     var warning by mutableStateOf("")
         private set
-    private var pendingInput: Uri? = null
     private fun t(zh: String, en: String) = choose(english, zh, en)
     var source by mutableStateOf<Source?>(null)
         private set
@@ -64,28 +75,132 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
         private set
     private val stopRequested = AtomicBoolean()
     @Volatile private var session: FFmpegSession? = null
+    @Volatile private var inputCancellation: CancellationSignal? = null
+    private var cancelPulse: Job? = null
+    private val packetProbe = PacketProbe(app, ::checkRunning)
+    private val queueStore = QueueStore(app, queueFilename)
+    private val snapshots = Channel<List<VideoJob>>(Channel.CONFLATED)
+    private val imports = Channel<List<Uri>>(Channel.UNLIMITED)
+    var jobs by mutableStateOf<List<VideoJob>>(emptyList())
+        private set
+    var activeId by mutableStateOf<String?>(null)
+        private set
+    var importMessage by mutableStateOf("")
+        private set
+    private var workerRunning = false
+    private var exportDetail = ""
+    private var trimMode = ""
+    private val importedFiles = File(app.filesDir, "imports")
+    private val covers = File(app.cacheDir, "video-covers")
+    val drafts get() = jobs.filter { it.state == QueueState.Draft }
+    val runningJobs get() = jobs.filter { it.state in setOf(QueueState.Queued, QueueState.Running) }.sortedBy { it.submitted }
+    val history get() = jobs.asReversed().filter { it.finished != 0L }.sortedByDescending { it.finished }
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (snapshot in snapshots) runCatching { queueStore.write(snapshot) }
+                .onFailure { Log.w("ZhenDu", "Could not save task history", it) }
+        }
+        viewModelScope.launch {
+            val restored = withContext(Dispatchers.IO) { queueStore.read() }
+            jobs = restored.map {
+                if (it.state == QueueState.Queued || it.state == QueueState.Running)
+                    it.copy(state = QueueState.Interrupted, finished = System.currentTimeMillis(),
+                        message = t("任务中断，可重试。", "Task interrupted. Retry to start again."))
+                else it
+            }
+            if (restored != jobs) persist()
+            if (source == null) drafts.firstOrNull()?.let { select(it.id) }
+            for (uris in imports) importVideos(uris)
+        }
+    }
+
+    private fun persist() { snapshots.trySend(jobs) }
+
+    private fun changeJob(id: String, save: Boolean = true, change: (VideoJob) -> VideoJob) {
+        jobs = jobs.map { if (it.id == id) change(it) else it }
+        if (save) persist()
+    }
+
+    fun select(id: String) {
+        val item = drafts.firstOrNull { it.id == id } ?: return
+        activeId = id
+        source = item.source
+        spec = item.spec
+        crfRange = settings.crfRange(spec.codec)
+    }
+
+    private fun selectNext() {
+        val next = drafts.firstOrNull()
+        if (next != null) select(next.id)
+        else {
+            activeId = null
+            source = null
+        }
+    }
 
     fun choose(uri: Uri) {
-        if (loading || exporting) return
-        viewModelScope.launch {
-            loading = true
-            status = t("正在读取视频…", "Reading video…")
-            try {
-                val selected = withContext(Dispatchers.IO) { readSource(uri) }
-                source = selected
-                outputs = emptyList()
-                completion = false
-                spec = spec.copy(trim = false, startMs = 0, endMs = selected.duration)
-                status = ""
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                Log.w("ZhenDu", "Cannot read video", error)
-                status = t("无法读取此视频，请选择手机里的视频文件。", "Could not read this video. Select a local video file.")
-            } finally {
-                loading = false
-                takePending()
+        accept(listOf(uri))
+    }
+
+    fun accept(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        loading = true
+        imports.trySend(uris.distinct())
+    }
+
+    private suspend fun importVideos(uris: List<Uri>) {
+        loading = true
+        importMessage = t("正在读取视频…", "Reading videos…")
+        val defaults = settings.readSpec()
+        var failed = 0
+        var added = 0
+        try {
+            for (uri in uris) {
+                if (jobs.any { it.source.origin == uri && it.state in setOf(QueueState.Draft, QueueState.Queued, QueueState.Running) }) continue
+                val id = UUID.randomUUID().toString()
+                try {
+                    val source = withContext(Dispatchers.IO) { importSource(id, uri) }
+                    jobs = jobs + VideoJob(id, source, defaults.copy(trim = false, startMs = 0, endMs = source.duration,
+                        preciseTrim = false, allowTrimReencode = false))
+                    added++
+                    persist()
+                    if (activeId == null) select(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    failed++
+                    Log.w("ZhenDu", "Cannot read video", error)
+                }
             }
+            importMessage = when {
+                failed > 0 -> t("已导入 $added 个视频，$failed 个无法读取。", "Imported $added videos. Could not read $failed.")
+                added == 0 -> t("所选视频已在列表中。", "The selected videos are already in the list.")
+                else -> ""
+            }
+        } finally { loading = false }
+    }
+
+    private fun importSource(id: String, uri: Uri): Source {
+        val metadata = readSource(uri)
+        if (uri.scheme != "content" || app.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }) {
+            return metadata
+        }
+        val persistent = runCatching {
+            app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isSuccess
+        if (persistent) return metadata
+        importedFiles.mkdirs()
+        val local = File(importedFiles, id)
+        try {
+            checkNotNull(app.contentResolver.openInputStream(uri)).use { input ->
+                local.outputStream().use { input.copyTo(it, 256 * 1024) }
+            }
+            check(local.length() > 0)
+            return metadata.copy(uri = Uri.fromFile(local))
+        } catch (error: Exception) {
+            local.delete()
+            throw error
         }
     }
 
@@ -107,6 +222,14 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                     if (!it.isNull(1)) bytes = it.getLong(1).takeIf { value -> value > 0 }
                 }
             }
+            fun column(key: String): String? = runCatching {
+                app.contentResolver.query(uri, arrayOf(key), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+            }.getOrNull()
+            val taken = column(MediaStore.Video.Media.DATE_TAKEN)?.toLongOrNull()?.takeIf { it > 0 }
+            val modified = column(MediaStore.Video.Media.DATE_MODIFIED)?.toLongOrNull()?.takeIf { it > 0 }?.times(1000)
+                ?: column(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)?.toLongOrNull()
+            val location = column(MediaStore.Video.Media.DATA)?.takeIf { it.isNotBlank() }
+                ?: column(MediaStore.Video.Media.RELATIVE_PATH)?.takeIf { it.isNotBlank() }?.let { it + name }.orEmpty()
             val frames = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
             val fps = if (android.os.Build.VERSION.SDK_INT >= 29) {
                 val extractor = android.media.MediaExtractor()
@@ -118,27 +241,20 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                 } catch (_: Exception) { null } finally { extractor.release() }
             } else null
             return Source(uri, name, duration, if (rotated) height else width, if (rotated) width else height,
-                bytes, fps ?: frames * 1000.0 / duration)
+                bytes, fps ?: frames * 1000.0 / duration, location, taken ?: modified ?: 0, taken != null)
         } finally {
             retriever.release()
         }
     }
 
     fun update(change: (ExportSpec) -> ExportSpec) {
-        if (!exporting && !loading) {
+        if (!loading && activeId != null) {
             val next = change(spec)
             if (spec.codec != next.codec) crfRange = settings.crfRange(next.codec)
             spec = next.copy(crf = next.crf.coerceIn(0, next.codec.maxCrf))
             settings.saveSpec(spec)
+            activeId?.let { id -> changeJob(id) { it.copy(spec = spec) } }
         }
-    }
-
-    fun accept(uri: Uri) {
-        if (exporting || loading || completion) pendingInput = uri else choose(uri)
-    }
-
-    private fun takePending() {
-        if (!loading && !exporting) pendingInput?.let { pendingInput = null; choose(it) }
     }
 
     fun changeLanguage(value: Language) {
@@ -165,21 +281,165 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun applyPreset(preset: SavedPreset) {
-        update { active -> preset.spec.copy(trim = active.trim, startMs = active.startMs, endMs = active.endMs) }
+        update { active -> preset.spec.copy(trim = active.trim, startMs = active.startMs, endMs = active.endMs,
+            throughEnd = active.throughEnd, preciseTrim = active.preciseTrim, allowTrimReencode = active.allowTrimReencode) }
     }
 
     fun mark(position: Long, start: Boolean): Boolean {
         val duration = source?.duration ?: return false
         val point = position.coerceIn(0, duration)
-        if (exporting || loading || (start && point >= spec.endMs) || (!start && point <= spec.startMs)) return false
-        spec = if (start) spec.copy(trim = true, startMs = point) else spec.copy(trim = true, endMs = point)
+        if (activeId == null || loading || (start && point >= spec.endMs) || (!start && point <= spec.startMs)) return false
+        update { if (start) it.copy(trim = true, startMs = point) else it.copy(trim = true, endMs = point, throughEnd = false) }
         return true
     }
 
+    fun sync(section: EditSection) {
+        val id = activeId ?: return
+        val current = spec
+        val skipped = mutableListOf<String>()
+        var changed = 0
+        jobs = jobs.map { job ->
+            if (job.state != QueueState.Draft || job.id == id || !job.selected) return@map job
+            val former = job.spec
+            val next = when (section) {
+                EditSection.Compression -> former.copy(compress = current.compress, codec = current.codec, crf = current.crf,
+                    preset = current.preset, longEdge = current.longEdge, width = current.width, height = current.height,
+                    fps = current.fps, customFps = current.customFps, color = current.color, audio = current.audio,
+                    audioKbps = current.audioKbps, container = current.container, copySubtitles = current.copySubtitles)
+                EditSection.Trim -> {
+                    val end = if (current.throughEnd) job.source.duration else current.endMs
+                    if (current.trim && (current.startMs >= end || end > job.source.duration)) {
+                        skipped += job.source.name
+                        return@map job
+                    }
+                    former.copy(trim = current.trim, startMs = if (current.trim) current.startMs else 0,
+                        endMs = if (current.trim) end else job.source.duration, throughEnd = !current.trim || current.throughEnd,
+                        preciseTrim = current.preciseTrim, allowTrimReencode = current.allowTrimReencode)
+                }
+                EditSection.Split -> former.copy(split = current.split, splitMode = current.splitMode, count = current.count,
+                    segmentMs = current.segmentMs, sizeMiB = current.sizeMiB, sizeSafe = current.sizeSafe)
+            }
+            changed++
+            job.copy(spec = next)
+        }
+        persist()
+        importMessage = t("已同步 $changed 个勾选视频。", "Synced $changed checked videos.")
+        if (skipped.isNotEmpty()) importMessage += " " + t("时长不足，已跳过：", "Skipped shorter videos: ") +
+            skipped.take(5).joinToString(" · ") + (if (skipped.size > 5) " … (${skipped.size})" else "")
+    }
+
+    fun setSelected(id: String, selected: Boolean) = changeJob(id) { it.copy(selected = selected) }
+
+    fun selectDrafts(invert: Boolean) {
+        jobs = jobs.map { if (it.state == QueueState.Draft) it.copy(selected = !invert || !it.selected) else it }
+        persist()
+    }
+
+    fun removeDraft(id: String) {
+        val removed = drafts.firstOrNull { it.id == id } ?: return
+        removeJobs(listOf(removed))
+        if (activeId == id) selectNext()
+    }
+
+    fun clearDrafts() {
+        if (loading) return
+        removeJobs(drafts)
+        selectNext()
+        importMessage = ""
+    }
+
+    fun clearHistory() {
+        removeJobs(history)
+    }
+
+    private fun removeJobs(removed: List<VideoJob>) {
+        val ids = removed.mapTo(hashSetOf(), VideoJob::id)
+        jobs = jobs.filterNot { it.id in ids }
+        persist()
+        val stillUsed = jobs.mapTo(hashSetOf()) { it.source.uri }
+        removed.map { it.source }.distinctBy(Source::uri)
+            .filterNot { it.uri in stillUsed }.forEach(::releaseSource)
+    }
+
+    fun resetDraftSpecs() {
+        if (loading || drafts.isEmpty()) return
+        val defaults = ExportSpec()
+        jobs = jobs.map { if (it.state == QueueState.Draft) it.copy(spec = defaults.copy(endMs = it.source.duration)) else it }
+        settings.saveSpec(defaults)
+        activeId?.let(::select)
+        persist()
+        importMessage = t("已恢复待处理视频的默认参数。", "Restored default settings for pending videos.")
+    }
+
+    private fun releaseSource(source: Source) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (source.uri.scheme == "file") {
+                val file = source.uri.path?.let(::File)
+                if (file?.parentFile == importedFiles) file.delete()
+            } else runCatching { app.contentResolver.releasePersistableUriPermission(source.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+    }
+
+    suspend fun thumbnail(source: Source): Bitmap? = withContext(Dispatchers.IO) {
+        covers.mkdirs()
+        val key = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("${source.uri}|${source.bytes}|${source.dateMs}".toByteArray()).take(12).joinToString("") { "%02x".format(it) }
+        val cache = File(covers, "$key.jpg")
+        BitmapFactory.decodeFile(cache.absolutePath)?.let { return@withContext it }
+        val image = runCatching { app.contentResolver.loadThumbnail(source.uri, Size(240, 144), null) }.getOrNull()
+            ?: runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(app, source.uri)
+                    retriever.getScaledFrameAtTime(minOf(3000, (source.duration - 1).coerceAtLeast(0)) * 1000,
+                        MediaMetadataRetriever.OPTION_CLOSEST, 240, 144)
+                } finally { retriever.release() }
+            }.getOrNull()
+        if (image != null) runCatching { cache.outputStream().use { image.compress(Bitmap.CompressFormat.JPEG, 84, it) } }
+        image
+    }
+
+    fun retry(id: String) {
+        val item = history.firstOrNull { it.id == id && it.state != QueueState.Done } ?: return
+        val draft = item.copy(id = UUID.randomUUID().toString(), state = QueueState.Draft, selected = true, submitted = 0,
+            finished = 0, progress = null, bytes = 0, parts = 0, message = "", error = "", outputs = emptyList())
+        jobs = jobs + draft
+        persist()
+        select(draft.id)
+    }
+
     fun export() {
-        val input = source ?: return
-        if (exporting || loading) return
-        val options = spec
+        if (loading || cancelling) return
+        val selected = drafts.filter { it.selected }
+        if (selected.isEmpty()) return
+        val waiting = selected.map { it.id }.toSet()
+        val submitted = System.currentTimeMillis()
+        jobs = jobs.map { if (it.id in waiting) it.copy(state = QueueState.Queued, submitted = submitted) else it }
+        if (activeId in waiting) selectNext()
+        persist()
+        if (workerRunning) return
+        workerRunning = true
+        exporting = true
+        viewModelScope.launch {
+            val completed = mutableListOf<Output>()
+            try {
+                while (true) {
+                    val job = runningJobs.firstOrNull { it.state == QueueState.Queued } ?: break
+                    exportJob(job)
+                    completed += outputs
+                }
+                outputs = completed
+                completion = completed.isNotEmpty()
+            } finally {
+                workerRunning = false
+                exporting = false
+            }
+        }
+    }
+
+    private suspend fun exportJob(job: VideoJob) {
+        val input = job.source
+        val options = job.spec
         exporting = true
         cancelling = false
         outputs = emptyList()
@@ -187,8 +447,10 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
         warning = ""
         progress = null
         status = t("正在准备视频…", "Preparing video…")
+        exportDetail = ""
+        trimMode = ""
         stopRequested.set(false)
-        viewModelScope.launch {
+        changeJob(job.id) { it.copy(state = QueueState.Running, message = status) }
             var directory: File? = null
             try {
                 directory = withContext(Dispatchers.IO) {
@@ -197,43 +459,125 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                 val task = directory
                 val local = withContext(Dispatchers.IO) {
                     val output = File(task, "source.media")
-                    checkNotNull(app.contentResolver.openInputStream(input.uri)).use { from ->
-                        output.outputStream().use { to ->
-                            val buffer = ByteArray(256 * 1024)
-                            while (true) {
-                                checkRunning()
-                                val count = from.read(buffer)
-                                if (count < 0) break
-                                to.write(buffer, 0, count)
+                    val signal = CancellationSignal()
+                    inputCancellation = signal
+                    try {
+                        checkRunning()
+                        checkNotNull(app.contentResolver.openAssetFileDescriptor(input.uri, "r", signal)).use { descriptor ->
+                            descriptor.createInputStream().use { from ->
+                                output.outputStream().use { to ->
+                                    val buffer = ByteArray(256 * 1024)
+                                    while (true) {
+                                        checkRunning()
+                                        val count = from.read(buffer)
+                                        if (count < 0) break
+                                        to.write(buffer, 0, count)
+                                    }
+                                }
                             }
                         }
+                    } finally {
+                        inputCancellation = null
                     }
                     output
                 }
-                val probe = withContext(Dispatchers.IO) { inspect(local) }
                 val extension = options.containerFor(input.name.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT))
+                val inputProbe = withContext(Dispatchers.IO) { inspect(local) }
+                val subtitles = if (options.copySubtitles) inputProbe.compatibleSubtitles(extension) else emptySet()
+                if (options.copySubtitles && subtitles.size < inputProbe.subtitles.size) warning =
+                    t("已跳过与输出容器不兼容的字幕轨。", "Subtitle tracks incompatible with the output container were skipped.")
                 val bySize = options.split && options.splitMode == SplitMode.Size
                 val output = File(task, (if (options.split) "part%03d" else "export") + ".$extension")
+                val position = AtomicLong()
+                val prepared = if (options.trim && !options.compress && options.preciseTrim) {
+                    status = t("正在分析精确截取边界…", "Checking precise trim boundaries…")
+                    changeJob(job.id, save = false) { it.copy(message = status) }
+                    withContext(Dispatchers.IO) {
+                        PreciseTrim(::checkRunning, { runPlan(it, position) }, ::inspect, packetProbe::write).prepare(local, inputProbe, options, task,
+                            extension in setOf("mp4", "mov", "m4v") &&
+                                input.name.substringAfterLast('.').lowercase() in setOf("mp4", "m4v", "mov"))
+                    }
+                } else null
+                val tag = "avc3".takeIf { prepared?.mode == PreparedTrim.Mode.Smart }
+                val trimmed = if (prepared != null) {
+                    trimMode = prepared.label(english)
+                    val result = if (options.split) File(task, "range.$extension") else output
+                    withContext(Dispatchers.IO) {
+                        val text = if (subtitles.isNotEmpty()) {
+                            val container = when (extension) {
+                                "mp4", "m4v", "mov" -> "mp4"
+                                "ts", "m2ts", "mts" -> "ts"
+                                else -> extension
+                            }
+                            val target = File(task, "precise/subtitles.$container")
+                            val args = FfmpegPlan.base + listOf("-i", local.absolutePath) +
+                                subtitleCopyArgs(subtitles, 0) +
+                                listOf("-bsf:s", subtitleWindow(prepared.start, prepared.length), target.absolutePath)
+                            runPlan(FfmpegPlan(args, prepared.length), position)
+                            target
+                        } else null
+                        val audio = if (options.audio != Audio.Remove && inputProbe.audioIndices.isNotEmpty()) {
+                            val target = File(task, "precise/audio.mka")
+                            val seek = listOf("-ss", decimal(prepared.start, 9))
+                            val args = buildList {
+                                addAll(FfmpegPlan.base)
+                                if (options.audio == Audio.Encode) addAll(seek)
+                                addAll(listOf("-i", local.absolutePath))
+                                if (options.audio == Audio.Copy) addAll(seek)
+                                addAll(listOf("-map", "0:a", "-vn", "-sn"))
+                                if (options.audio == Audio.Copy) addAll(listOf("-c:a", "copy"))
+                                else addAll(listOf("-c:a", if (extension == "webm") "libopus" else "aac", "-b:a", "${options.audioKbps}k"))
+                                addAll(listOf("-t", decimal(prepared.length, 9), "-avoid_negative_ts", "disabled", target.absolutePath))
+                            }
+                            runPlan(FfmpegPlan(args, prepared.length), position)
+                            target
+                        } else null
+                        val args = buildList {
+                            addAll(FfmpegPlan.base + listOf("-i", prepared.video.absolutePath, "-i", local.absolutePath))
+                            if (audio != null) addAll(listOf("-i", audio.absolutePath))
+                            if (text != null) addAll(listOf("-i", text.absolutePath))
+                            addAll(listOf("-map", "0:v:0"))
+                            if (audio != null) addAll(listOf("-map", "2:a?"))
+                            if (text != null) addAll(listOf("-map", if (audio == null) "2:s?" else "3:s?"))
+                            addAll(listOf("-map_metadata", "1", "-map_chapters", "-1", "-c", "copy"))
+                            if (tag != null) addAll(listOf("-tag:v", tag))
+                            addAll(listOf("-flush_packets", "1", result.absolutePath))
+                        }
+                        runPlan(FfmpegPlan(args, prepared.length), position)
+                    }
+                    result
+                } else null
+                val stageInput = if (prepared != null && options.split) checkNotNull(trimmed) else local
+                val probe = if (stageInput == local) inputProbe else withContext(Dispatchers.IO) { inspect(stageInput) }
+                val stageOptions = if (stageInput == local) options else options.copy(trim = false, preciseTrim = false,
+                    audio = if (options.audio == Audio.Remove) Audio.Remove else Audio.Copy)
                 // On Android, x265 can stall when the segment muxer drains its output directly.
                 val stageHevc = options.compress && options.codec == Codec.HEVC && options.split && !bySize
                 val encoded = File(task, "encoding.$extension")
-                val plan = if (bySize) null else FfmpegPlan.create(local.absolutePath,
-                    if (stageHevc) encoded else output, probe, options, fastStart = !stageHevc,
-                    encodeBeforeSplit = stageHevc)
-                val position = AtomicLong()
+                val alreadyTrimmed = prepared != null && !options.split
+                val plan = if (bySize || alreadyTrimmed) null else FfmpegPlan.create(stageInput.absolutePath,
+                    if (stageHevc) encoded else output, probe, stageOptions, fastStart = !stageHevc,
+                    encodeBeforeSplit = stageHevc, videoTag = tag)
+                val mediaProgress = AtomicLong(-1)
+                val remuxing = AtomicBoolean()
                 status = t("正在处理…", "Processing…")
                 coroutineScope {
                     val tick = launch {
                         while (true) {
-                            if (stopRequested.get()) session?.let { FFmpegKit.cancel(it.sessionId) }
-                            else {
-                                val bytes = withContext(Dispatchers.IO) {
-                                    task.listFiles().orEmpty().filter { it.extension == extension &&
-                                        (it.name.startsWith("part") || it.name.startsWith("export") || it.name.startsWith("encoding")) }
-                                        .sumOf(File::length)
+                            if (!stopRequested.get()) {
+                                val (bytes, count) = withContext(Dispatchers.IO) {
+                                    val generated = task.listFiles().orEmpty().filter { it.extension == extension &&
+                                        (it.name.startsWith("part") || it.name.startsWith("export")) }
+                                    val bytes = generated.sumOf(File::length).takeIf { generated.isNotEmpty() } ?: encoded.length()
+                                    bytes to generated.count { it.length() > 64 }
                                 }
-                                status = t("正在处理 · ${formatBytes(bytes)}", "Processing · ${formatBytes(bytes)}")
-                                progress = plan?.let { (position.get() / (10 * it.duration)).toInt().coerceIn(0, 99) }
+                                if (stopRequested.get()) break
+                                status = if (remuxing.get()) t("正在分段封装…", "Muxing segments…")
+                                    else t("正在处理…", "Processing…")
+                                progress = if (remuxing.get()) null else mediaProgress.get().takeIf { it >= 0 }?.toInt()
+                                changeJob(job.id, save = false) {
+                                    it.copy(message = status, progress = progress, bytes = bytes, parts = count)
+                                }
                             }
                             delay(350)
                         }
@@ -241,8 +585,11 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                     try {
                         withContext(Dispatchers.IO) {
                             if (plan != null) {
-                                runPlan(plan, position)
+                                runPlan(plan, position) { ms ->
+                                    mediaProgress.set(exportProgress(ms, plan.duration * 1000))
+                                }
                                 if (stageHevc) {
+                                    remuxing.set(true)
                                     val staged = inspect(encoded)
                                     val cuts = if (options.splitMode == SplitMode.Count)
                                         (1 until options.count).map { plan.duration * it / options.count } else null
@@ -252,22 +599,28 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                                         AtomicLong())
                                     encoded.delete()
                                 }
-                            } else SizeExport(task, extension, ::checkRunning, { runPlan(it, position) }, ::inspect)
-                                .process(local, probe, options)
+                            } else if (bySize) SizeExport(task, extension, ::checkRunning,
+                                { step, onTime -> runPlan(step, position, onTime) }, ::inspect, packetProbe::write, tag) { elapsed, duration ->
+                                mediaProgress.set(exportProgress(elapsed, duration))
+                            }
+                                .process(stageInput, probe, stageOptions)
                         }
                     } finally {
-                        session = null
                         tick.cancel()
                     }
                 }
+                checkRunning()
                 progress = null
                 status = t("正在检查成品…", "Checking output…")
+                changeJob(job.id, save = false) { it.copy(message = status, progress = null) }
                 val files = withContext(Dispatchers.IO) {
                     task.listFiles().orEmpty().filter { it.extension == extension &&
                         (it.name.startsWith("part") || it.name.startsWith("export")) }
                         .sortedBy { if (options.split) it.nameWithoutExtension.removePrefix("part").toIntOrNull() ?: 0 else 0 }.map {
                         checkRunning()
                         if (it.length() == 0L) throw EditorError("导出文件为空。", "An output file is empty.")
+                        if (prepared != null) runPlan(FfmpegPlan(listOf("-v", "error", "-xerror", "-i", it.absolutePath,
+                            "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "null", "-"), 0.0), position)
                         it to (inspect(it).duration * 1000).roundToLong()
                     }.also { if (it.isEmpty()) throw EditorError("未生成成品。", "No output was generated.") }
                 }
@@ -279,41 +632,63 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                             "A part reached ${formatBytes(maximum)} and exceeded the target. A keyframe gap may be too large. Increase the limit or enable compression."
                         ) else EditorError("最大分段为 ${formatBytes(maximum)}，超过目标。", "A part reached ${formatBytes(maximum)} and exceeded the target.")
                         if (options.sizeSafe) throw msg
-                        warning = t(msg.zh, msg.en)
+                        warning = listOf(warning, t(msg.zh, msg.en)).filter(String::isNotBlank).joinToString(" · ")
                     }
                 }
                 status = t("正在保存到相册…", "Saving to gallery…")
-                outputs = withContext(Dispatchers.IO) { publish(files, options.split) }
+                changeJob(job.id, save = false) {
+                    it.copy(message = status, bytes = files.sumOf { pair -> pair.first.length() }, parts = files.size)
+                }
+                val published = withContext(Dispatchers.IO) { publish(files, options.split) }
+                if (stopRequested.get()) {
+                    withContext(Dispatchers.IO) {
+                        published.forEach { runCatching { app.contentResolver.delete(it.uri, null, null) } }
+                    }
+                    checkRunning()
+                }
+                outputs = published
                 status = t("已保存到相册 · ${outputs.size} 个视频", "Saved to gallery · ${outputs.size} videos")
-                completion = true
+                changeJob(job.id) { it.copy(state = QueueState.Done, progress = 100, bytes = outputs.sumOf(Output::bytes),
+                    parts = outputs.size, outputs = outputs, message = listOf(status, trimMode, warning)
+                        .filter(String::isNotBlank).joinToString(" · "), finished = System.currentTimeMillis()) }
             } catch (cancelled: CancellationException) {
                 status = t("已取消导出。", "Export cancelled.")
+                changeJob(job.id, change = ::cancelledJob)
                 if (!stopRequested.get()) throw cancelled
             } catch (error: Exception) {
-                Log.w("ZhenDu", "Export failed", error)
+                if (!stopRequested.get()) Log.w("ZhenDu", "Export failed", error)
                 status = if (stopRequested.get()) t("已取消导出。", "Export cancelled.")
                     else if (error is EditorError) t(error.zh, error.en)
                     else t("导出失败，请检查视频和手机剩余空间。", "Export failed. Check the source video and available storage.")
+                failedJob(job.id, error)
             } catch (error: LinkageError) {
                 Log.w("ZhenDu", "Could not load FFmpeg", error)
                 status = t("无法加载 FFmpeg，请确认安装了对应架构的 APK。", "Could not load FFmpeg. Check the APK architecture.")
+                failedJob(job.id, error)
             } finally {
                 directory?.let { dir -> withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { dir.deleteRecursively() } }
+                cancelPulse?.cancel()
+                cancelPulse = null
                 progress = null
                 cancelling = false
-                exporting = false
-                if (!completion) takePending()
             }
-        }
+    }
+
+    private fun failedJob(id: String, error: Throwable) {
+        changeJob(id) { if (stopRequested.get()) cancelledJob(it) else it.copy(state = QueueState.Failed,
+            message = status, error = listOf(status, error.message.orEmpty(), exportDetail).filter(String::isNotBlank)
+                .distinct().joinToString("\n\n"), finished = System.currentTimeMillis()) }
     }
 
     fun dismissCompletion() {
         completion = false
-        takePending()
     }
 
-    private fun runPlan(plan: FfmpegPlan, position: AtomicLong) {
-        val worker = FFmpegSession.create(plan.arguments.toTypedArray(), null, null) { stats -> position.set(stats.time.toLong()) }
+    private fun runPlan(plan: FfmpegPlan, position: AtomicLong, onTime: (Double) -> Unit = {}) {
+        val worker = FFmpegSession.create(plan.arguments.toTypedArray(), null, null) { stats ->
+            position.set(stats.time.toLong())
+            onTime(stats.time)
+        }
         session = worker
         position.set(0)
         try {
@@ -325,6 +700,7 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
             val limitedEof = "-fs" in plan.arguments && worker.returnCode?.value == -541478725
                 && File(plan.arguments.last()).length() > 0
             if (!ReturnCode.isSuccess(worker.returnCode) && !limitedEof) {
+                exportDetail = worker.output.orEmpty().takeLast(2500)
                 Log.w("ZhenDu", "FFmpeg exit ${worker.returnCode}: ${plan.arguments} · ${worker.output.orEmpty().takeLast(2500)}")
                 throw EditorError("FFmpeg 导出失败。请检查源文件、编码或输出容器。",
                     "FFmpeg export failed. Check the source, encoder or output container.")
@@ -334,7 +710,8 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
 
     private fun inspect(file: File): VideoProbe {
         checkRunning()
-        val json = probeToFile(file, listOf("-show_streams", "-show_format", "-of", "json"), "stream-info.json", ::checkRunning)
+        val json = probeToFile(file, listOf("-show_streams", "-show_format", "-of", "json"),
+            File(file.parentFile, "stream-info.json"), ::checkRunning)
         val data = try {
             val text = json.readText()
             val start = text.indexOf('{')
@@ -363,11 +740,15 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
             format?.optString("start_time")?.toDoubleOrNull() ?: 0.0, video.optString("codec_name"),
             streams.filter { it.optString("codec_type") == "audio" }.map { it.getInt("index") }.toSet(),
             video.optString("duration").toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 } ?: duration,
-            video.optString("color_space"))
+            video.optString("color_space"), video.optString("pix_fmt"), video.optString("time_base"),
+            video.optInt("nal_length_size"), video.optString("field_order"), video.optString("color_transfer"),
+            video.optString("sample_aspect_ratio"), rotation,
+            streams.filter { it.optString("codec_type") == "subtitle" }.associate { it.getInt("index") to it.optString("codec_name") })
     }
 
     private fun publish(files: List<Pair<File, Long>>, split: Boolean): List<Output> {
         val resolver = app.contentResolver
+        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val inserted = mutableListOf<Uri>()
         val stamp = System.currentTimeMillis()
         try {
@@ -392,7 +773,7 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                     put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/帧渡")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
-                val uri = checkNotNull(resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values))
+                val uri = checkNotNull(resolver.insert(collection, values))
                 inserted += uri
                 checkNotNull(resolver.openOutputStream(uri)).use { output ->
                     file.inputStream().use { from ->
@@ -413,7 +794,13 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
                 checkRunning()
                 check(resolver.update(uri, visible, null, null) == 1)
             }
-            return results
+            checkRunning()
+            return results.map { output ->
+                val fileUri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY, ContentUris.parseId(output.uri))
+                // Some vendor media scanners classify avc3 MP4 files as audio-only. The
+                // Files URI follows the same row regardless of its indexed media type.
+                output.copy(uri = fileUri)
+            }
         } catch (error: Exception) {
             inserted.forEach { runCatching { resolver.delete(it, null, null) } }
             throw error
@@ -424,17 +811,45 @@ class VideoEditor(private val app: Application) : AndroidViewModel(app) {
         if (stopRequested.get()) throw CancellationException("Export cancelled")
     }
 
-    fun cancel() {
-        if (!exporting) return
+    private fun cancelRunning(job: VideoJob) {
+        if (cancelling) return
         stopRequested.set(true)
         cancelling = true
         status = t("正在取消…", "Cancelling…")
-        session?.let { FFmpegKit.cancel(it.sessionId) }
+        changeJob(job.id, save = false) { it.copy(message = status) }
+        cancelPulse = viewModelScope.launch(Dispatchers.IO) {
+            inputCancellation?.cancel()
+            while (true) {
+                stopEncoding()
+                delay(50)
+            }
+        }
+    }
+
+    private fun stopEncoding() {
+        session?.takeIf { it.state == SessionState.RUNNING }?.let { FFmpegKit.cancel(it.sessionId) }
+    }
+
+    private fun cancelledJob(job: VideoJob) = job.copy(state = QueueState.Cancelled,
+        message = t("已取消导出。", "Export cancelled."), progress = null, bytes = 0, parts = 0,
+        finished = System.currentTimeMillis())
+
+    fun cancelQueued(id: String) {
+        val job = runningJobs.firstOrNull { it.id == id } ?: return
+        if (job.state == QueueState.Running) cancelRunning(job)
+        else changeJob(id, change = ::cancelledJob)
+    }
+
+    fun cancelAll() {
+        val running = runningJobs.firstOrNull { it.state == QueueState.Running }
+        jobs = jobs.map { if (it.state == QueueState.Queued) cancelledJob(it) else it }
+        persist()
+        if (running != null) cancelRunning(running)
     }
 
     override fun onCleared() {
         stopRequested.set(true)
-        session?.let { FFmpegKit.cancel(it.sessionId) }
+        stopEncoding()
     }
 }
 

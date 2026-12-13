@@ -36,18 +36,23 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
             Choice(tr("编码格式", "Video codec"), spec.codec, Codec.entries, Codec::title, enabled) { value ->
                 update { it.copy(codec = value) }
             }
-            NumberRow("CRF", spec.crf.toString(), "0–${spec.codec.maxCrf}", enabled, KeyboardType.Number) { raw ->
+            val crfHelp = tr("CRF 越小，画质通常越高，文件也可能越大。拖动滑块或点击数值输入。可在高级选项中更改滑块范围。",
+                "Lower CRF usually means higher quality and a larger file. Drag the slider or tap the value to enter it. Change the slider range in Advanced options.")
+            NumberRow("CRF", spec.crf.toString(), "0–${spec.codec.maxCrf}", enabled, KeyboardType.Number, crfHelp) { raw ->
                 val value = raw.toIntOrNull()?.takeIf { it in 0..spec.codec.maxCrf } ?: return@NumberRow false
                 update { it.copy(crf = value) }
                 true
             }
             Slider(spec.crf.coerceIn(range).toFloat(), { value -> update { it.copy(crf = value.roundToInt()) } },
                 valueRange = range.first.toFloat()..range.last.toFloat(), enabled = enabled)
-            Text("${range.first}–${range.last} · " + tr("CRF 越小，画质越高", "Lower CRF gives higher quality"),
-                style = MaterialTheme.typography.bodySmall)
             if (spec.crf !in range) Text(tr("已使用输入值，超出滑块范围。", "Using the entered value outside the slider range."),
                 style = MaterialTheme.typography.bodySmall)
-            Text(tr("编码预设", "Encoder preset") + " · ${spec.preset}")
+            val presetLabel = tr("编码预设", "Encoder preset")
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("$presetLabel · ${spec.preset}", Modifier.weight(1f))
+                SettingHelp(presetLabel, tr("较快的预设缩短编码时间。较慢的预设会用更多时间提高压缩效率。在相同 CRF 下，输出大小仍可能不同。",
+                    "Faster presets reduce encoding time. Slower presets spend more time improving compression efficiency. File size can still vary at the same CRF."))
+            }
             IndexSlider(presets.indexOf(spec.preset), presets.size, enabled) { index -> update { it.copy(preset = presets[index]) } }
         }
         TextButton({ advanced = !advanced }) {
@@ -105,6 +110,9 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
             val containerNames = listOf(tr("自动", "Auto"), "MP4", "MKV", "WebM", "MOV", "TS", tr("复制源容器", "Same as input"))
             Choice(tr("输出容器", "Output container"), spec.container, Container.entries,
                 { containerNames[it.ordinal] }, enabled) { value -> update { it.copy(container = value) } }
+            SwitchRow(tr("复制字幕（需容器兼容）", "Copy subtitles (when compatible)"), spec.copySubtitles, enabled) { value ->
+                update { it.copy(copySubtitles = value) }
+            }
         }
     }
     if (adjustRange) {
@@ -133,12 +141,23 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
     SettingsCard {
         SwitchRow(tr("启用 A/B 截取", "Enable A/B trim"), spec.trim, enabled) { value -> update { it.copy(trim = value) } }
         if (spec.trim) {
+            if (!spec.compress) {
+                SwitchRow(tr("精确截取", "Precise trim"), spec.preciseTrim, enabled) { value ->
+                    update { it.copy(preciseTrim = value) }
+                }
+                if (spec.preciseTrim) {
+                    Text(tr("尽量只重编码边界，复制中间原始视频流。", "Encode boundaries as needed and copy the original video between them."),
+                        style = MaterialTheme.typography.bodySmall)
+                    SwitchRow(tr("无法安全拼接时允许整段重编码", "Allow full re-encoding if the splice is unsafe"),
+                        spec.allowTrimReencode, enabled) { value -> update { it.copy(allowTrimReencode = value) } }
+                }
+            }
             RangeSlider((spec.startMs / source.duration.toFloat())..(spec.endMs / source.duration.toFloat()),
                 { range ->
                     val start = (range.start * source.duration).roundToLong().coerceIn(0, source.duration)
                     val end = (range.endInclusive * source.duration).roundToLong().coerceIn(0, source.duration)
                     if (end > start) {
-                        update { it.copy(startMs = start, endMs = end) }
+                        update { it.copy(startMs = start, endMs = end, throughEnd = if (end != spec.endMs) end == source.duration else it.throughEnd) }
                         player.pause()
                         player.seekTo((if (start != spec.startMs) start else end).coerceAtMost(source.duration - 1))
                     }
@@ -149,9 +168,12 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
             NumberRow(tr("B 点（秒）", "B (seconds)"), compact(spec.endMs / 1000.0),
                 tr("A < B ≤ 视频时长", "A < B ≤ video duration"), enabled) { raw ->
                 parseSeconds(raw)?.takeIf { it > spec.startMs && it <= source.duration }
-                    ?.let { value -> update { it.copy(endMs = value) }; true } ?: false
+                    ?.let { value -> update { it.copy(endMs = value, throughEnd = false) }; true } ?: false
             }
-            TextButton({ update { it.copy(startMs = 0, endMs = source.duration) } }, enabled = enabled) {
+            TextButton({ update { it.copy(endMs = source.duration, throughEnd = true) } }, enabled = enabled) {
+                Text(tr("设 B 为片尾", "Set B to end"))
+            }
+            TextButton({ update { it.copy(startMs = 0, endMs = source.duration, throughEnd = true) } }, enabled = enabled) {
                 Text(tr("重置范围", "Reset range"))
             }
         }
@@ -159,7 +181,7 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
             FilledTonalButton({ mark(true) }, enabled = enabled) { Text(tr("当前画面设 A", "Set A here")) }
             FilledTonalButton({ mark(false) }, enabled = enabled) { Text(tr("当前画面设 B", "Set B here")) }
         }
-        if (spec.trim && !spec.compress) Text(tr("流复制按关键帧切入，可能带上 A 点之前的画面。", "Stream copy starts at a keyframe and may include frames before A."),
+        if (spec.trim && !spec.compress && !spec.preciseTrim) Text(tr("流复制按关键帧切入，可能带上 A 点之前的画面。", "Stream copy starts at a keyframe and may include frames before A."),
             style = MaterialTheme.typography.bodySmall)
     }
 }
@@ -199,6 +221,7 @@ fun SplitPage(spec: ExportSpec, enabled: Boolean, update: ((ExportSpec) -> Expor
 @Composable
 fun PreferencesDialog(editor: VideoEditor, close: () -> Unit) {
     var about by rememberSaveable { mutableStateOf(false) }
+    var presetsExpanded by rememberSaveable { mutableStateOf(false) }
     var nameDialog by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf<SavedPreset?>(null) }
     var remove by remember { mutableStateOf<SavedPreset?>(null) }
@@ -209,9 +232,16 @@ fun PreferencesDialog(editor: VideoEditor, close: () -> Unit) {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 val labels = listOf(tr("自动选择", "System default"), "简体中文", "English")
                 Choice(tr("语言", "Language"), editor.language, Language.entries, { labels[it.ordinal] }, !busy, editor::changeLanguage)
-                TextButton({ about = true }) { Text(tr("关于", "About")) }
+                OutlinedButton({ about = true }, Modifier.fillMaxWidth()) {
+                    ControlIcon(Glyph.Info)
+                    Spacer(Modifier.width(8.dp))
+                    Text(tr("关于", "About"))
+                }
                 HorizontalDivider()
-                Text(tr("预设管理", "Presets"), style = MaterialTheme.typography.titleMedium)
+                TextButton({ presetsExpanded = !presetsExpanded }, Modifier.fillMaxWidth()) {
+                    Text(if (presetsExpanded) tr("收起预设管理 ▴", "Hide presets ▴") else tr("展开预设管理 ▾", "Manage presets ▾"))
+                }
+                if (presetsExpanded) {
                 TextButton({ rename = null; name = ""; nameDialog = true }, enabled = !busy) {
                     Text(tr("保存当前配置", "Save current settings"))
                 }
@@ -223,6 +253,7 @@ fun PreferencesDialog(editor: VideoEditor, close: () -> Unit) {
                         TextButton({ rename = preset; name = preset.name; nameDialog = true }, enabled = !busy) { Text(tr("重命名", "Rename")) }
                         TextButton({ remove = preset }, enabled = !busy) { Text(tr("删除", "Delete")) }
                     }
+                }
                 }
             }
         }, confirmButton = { TextButton(close) { Text(tr("完成", "Done")) } })
@@ -325,19 +356,32 @@ private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean, change:
 
 @Composable
 private fun NumberRow(label: String, value: String, limits: String, enabled: Boolean,
-                      keyboard: KeyboardType = KeyboardType.Decimal, commit: (String) -> Boolean) {
+                      keyboard: KeyboardType = KeyboardType.Decimal, help: String? = null, commit: (String) -> Boolean) {
     var edit by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable { mutableStateOf("") }
     var invalid by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled) {
-        draft = value; invalid = false; edit = true
-    }, Arrangement.SpaceBetween, Alignment.CenterVertically) {
-        Text(label)
-        Text("$value  " + tr("编辑", "Edit"), color = MaterialTheme.colorScheme.primary)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(enabled) {
+            draft = value; invalid = false; edit = true
+        }, Arrangement.SpaceBetween, Alignment.CenterVertically) {
+            Text(label)
+            Text("$value  " + tr("编辑", "Edit"), color = MaterialTheme.colorScheme.primary)
+        }
+        if (help != null) SettingHelp(label, help)
     }
     if (edit) AlertDialog(onDismissRequest = { edit = false }, title = { Text(label) },
         text = { OutlinedTextField(draft, { draft = it; invalid = false }, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = keyboard), isError = invalid, supportingText = { Text(limits) }) },
         confirmButton = { TextButton({ if (commit(draft.trim())) edit = false else invalid = true }) { Text(tr("确定", "OK")) } },
         dismissButton = { TextButton({ edit = false }) { Text(tr("取消", "Cancel")) } })
+}
+
+@Composable
+private fun SettingHelp(title: String, description: String) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    GlyphButton(Glyph.Help, tr("$title 说明", "$title help"), MaterialTheme.colorScheme.primary) { open = true }
+    if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text(title) },
+        text = { Text(description) },
+        confirmButton = { TextButton({ open = false }) { Text(tr("关闭", "Close")) } })
 }

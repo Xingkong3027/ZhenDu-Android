@@ -2,9 +2,19 @@
 
 [简体中文](README.md)
 
-ZhenDu is an offline video compressor, trimmer and splitter for Android. The 0.3.1 ARM64 test build supports Android 10 and above and targets Android 16. [Download the APK](https://github.com/Xingkong3027/ZhenDu-Android/releases)
+ZhenDu is an offline video compressor, trimmer and splitter for Android. The 0.4.3 ARM64 test build supports Android 10 and above and targets Android 16. [Published releases](https://github.com/Xingkong3027/ZhenDu-Android/releases)
 
-- Select one video through the system gallery or file picker, or send it to ZhenDu from another app.
+On desktop, [ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu) supports Explorer context menus and batch processing. [Download for Windows](https://github.com/Xingkong3027/ZhenDu/releases/latest)
+
+- Pick multiple videos through the system gallery or file picker, or send videos from another app. The task screen shows pending, processing, and completed jobs.
+- Jobs export in submission order, and history shows the newest entries first. Use Cancel all in the Processing tab to stop the active job and cancel waiting jobs. Finished videos stay in the gallery.
+- Export progress follows video time, and output size updates independently. Checking and saving outputs show their own stage messages.
+- Edit videos individually or sync compression, trim, and split settings to checked pending videos.
+- Import from Gallery or Files directly in Pending, and use Select all or Invert selection for batch exports.
+- Swipe across the editor’s file-name buttons to switch videos. Pending and history lists can be cleared while keeping the video files.
+- CRF and encoder presets have separate help buttons. Copy subtitles is under Advanced options, alongside the output container.
+- Editor previews open paused. Previews launched from task history play automatically. Double-tap to play or pause, or hold either edge while playing for temporary 2× speed. Use the captions button to toggle supported embedded subtitles. Export copies subtitle tracks compatible with the selected container by default.
+- Precise trim is available with compression disabled and defaults to off. Compatible H.264 MP4 files retain the original middle video stream. Full re-encoding requires a separate opt-in.
 - Use the player timeline and A/B controls in portrait or fullscreen. In landscape the editor places the preview on the left and settings on the right.
 - Compress with H.264, H.265, VP9 or AV1. Adjust CRF numerically or with a slider. Advanced settings cover dimensions, frame rate, color range, audio and output container.
 - Split by count, duration or target MiB. Conservative size validation is enabled by default. In stream-copy mode, source keyframes determine available cut points.
