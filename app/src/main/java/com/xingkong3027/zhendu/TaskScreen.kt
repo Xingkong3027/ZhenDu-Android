@@ -62,7 +62,7 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
                     }
                     GlyphButton(Glyph.InvertSelection, tr("反选", "Invert selection")) { editor.selectDrafts(invert = true) }
                     GlyphButton(Glyph.Clear, tr("清空所有", "Clear all"), enabled = !editor.loading) { clear = tab.name }
-                } else TextButton({ clear = tab.name }) {
+                } else TextButton({ clear = tab.name }, enabled = !editor.loading) {
                     ControlIcon(Glyph.Clear)
                     Spacer(Modifier.width(4.dp))
                     Text(tr("清空历史", "Clear history"), maxLines = 1)
@@ -116,9 +116,9 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
                         VideoRow(editor, job.source, open = { showDetail(job.id) })
                         when (job.state) {
                             QueueState.Draft -> Row(verticalAlignment = Alignment.CenterVertically) {
-                                Checkbox(job.selected, { editor.setSelected(job.id, it) })
-                                TextButton({ edit(job.id) }) { Text(tr("编辑", "Edit")) }
-                                TextButton({ editor.removeDraft(job.id) }) {
+                                Checkbox(job.selected, withFeedback { editor.setSelected(job.id, it) }, enabled = !editor.loading)
+                                TextButton({ edit(job.id) }, enabled = !editor.loading) { Text(tr("编辑", "Edit")) }
+                                TextButton({ editor.removeDraft(job.id) }, enabled = !editor.loading) {
                                     ControlIcon(Glyph.Remove)
                                     Spacer(Modifier.width(4.dp))
                                     Text(tr("移除", "Remove"))
@@ -159,7 +159,9 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
                                 Text(job.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                                 Row {
                                     TextButton({ showDetail(job.id) }) { Text(tr("查看详情", "Details")) }
-                                    TextButton({ editor.retry(job.id); changeTab(TaskTab.Pending) }) { Text(tr("重试", "Retry")) }
+                                    TextButton({ editor.retry(job.id); changeTab(TaskTab.Pending) }, enabled = !editor.loading) {
+                                        Text(tr("重试", "Retry"))
+                                    }
                                 }
                             }
                         }
@@ -167,6 +169,8 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
                 }
             }
             if (tab == TaskTab.Pending) {
+                if (editor.importMessage.isNotBlank()) Text(editor.importMessage,
+                    Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(importGallery, Modifier.weight(1f), enabled = !editor.loading) {
                         Text(tr("从相册导入", "Import from gallery"), maxLines = 1)

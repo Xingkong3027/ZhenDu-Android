@@ -21,6 +21,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -86,7 +89,7 @@ class MainActivity : ComponentActivity() {
             val language = editor.language
             val system = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language
             val english = language == Language.English || language == Language.Auto && system != "zh"
-            CompositionLocalProvider(LocalEnglish provides english) {
+            CompositionLocalProvider(LocalEnglish provides english, LocalHapticsEnabled provides editor.hapticsEnabled) {
                 MaterialTheme(colorScheme = colors) { EditorScreen(editor) }
             }
         }
@@ -118,6 +121,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun EditorScreen(editor: VideoEditor) {
     val activity = LocalContext.current as ComponentActivity
+    val view = LocalView.current
     val en = LocalEnglish.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), editor::accept)
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), editor::accept)
@@ -202,7 +206,13 @@ private fun EditorScreen(editor: VideoEditor) {
         playerResult = null
         activity.requestedOrientation = savedOrientation
     }
-    BackHandler(fullscreen || taskScreen) { if (fullscreen) closeFull() else backFromTasks() }
+    BackHandler(fullscreen || taskScreen || settings) {
+        when {
+            fullscreen -> closeFull()
+            settings -> settings = false
+            else -> backFromTasks()
+        }
+    }
     DisposableEffect(fullscreen) {
         val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
         if (fullscreen) {
@@ -212,8 +222,10 @@ private fun EditorScreen(editor: VideoEditor) {
         onDispose { if (fullscreen) controller.show(WindowInsetsCompat.Type.systemBars()) }
     }
     fun mark(start: Boolean) {
-        if (!editor.mark(player.currentPosition, start)) Toast.makeText(activity,
-            choose(en, "A 点必须早于 B 点。", "Point A must be before B."), Toast.LENGTH_SHORT).show()
+        if (!editor.mark(player.currentPosition, start)) {
+            if (editor.hapticsEnabled) Haptics.error(view)
+            Toast.makeText(activity, choose(en, "A 点必须早于 B 点。", "Point A must be before B."), Toast.LENGTH_SHORT).show()
+        }
     }
     fun share(items: List<Output>) {
         if (items.isEmpty()) return
@@ -229,6 +241,21 @@ private fun EditorScreen(editor: VideoEditor) {
         activity.startActivity(Intent.createChooser(action, choose(en, "分享视频", "Share video")))
     }
 
+    if (editor.importPromptCount > 0) {
+        AlertDialog(
+            onDismissRequest = { editor.decideImport(null) },
+            title = { Text(tr("再次导入视频", "Import more videos")) },
+            text = { Text(tr("列表已有待处理视频。如何导入新选的 ${editor.importPromptCount} 个视频？移除现有只会清理待处理列表。",
+                "Videos are already pending. How do you want to import the ${editor.importPromptCount} selected videos? Replacing only clears the pending list.")) },
+            confirmButton = { TextButton({ editor.decideImport(ImportAction.Add) }) { Text(tr("添加视频", "Add videos")) } },
+            dismissButton = {
+                Row {
+                    TextButton({ editor.decideImport(null) }) { Text(tr("取消", "Cancel")) }
+                    TextButton({ editor.decideImport(ImportAction.Replace) }) { Text(tr("移除现有", "Replace pending")) }
+                }
+            }
+        )
+    }
     if (fullscreen && previewUri != null) {
         VideoPlayer(player, playerResult?.durationMs ?: source?.duration ?: 0L, spec, playerResult == null && editable,
             true, { closeFull() }, ::mark, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout))
@@ -241,7 +268,10 @@ private fun EditorScreen(editor: VideoEditor) {
             { openFull(it) }, ::share, openGallery, openFiles)
         return
     }
-    if (settings) PreferencesDialog(editor, { settings = false })
+    if (settings) {
+        PreferencesScreen(editor) { settings = false }
+        return
+    }
     if (confirmReset) {
         ConfirmListAction(tr("重置处理参数", "Reset processing settings"),
             tr("将全部待处理视频的压缩、截取和分割参数恢复默认。", "Restore default compression, trim, and split settings for all pending videos."),
@@ -502,13 +532,20 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                     Modifier.padding(start = 10.dp, top = 6.dp), color = Color.White,
                     style = MaterialTheme.typography.bodySmall)
                 val total = duration.coerceAtLeast(1)
-                Slider(value = dragging ?: (current.coerceIn(0, total) / total.toFloat()),
-                    onValueChange = { dragging = it },
+                val sliderValue = dragging ?: current.coerceIn(0, total) / total.toFloat()
+                val sliderInteractions = remember { MutableInteractionSource() }
+                val sliderDragged by sliderInteractions.collectIsDraggedAsState()
+                val ticks = rememberSliderTicks()
+                Slider(value = sliderValue,
+                    onValueChange = {
+                        ticks?.changed(sliderDragged, sliderValue, it, maxOf(0.05f, 500f / total))
+                        dragging = it
+                    },
                     onValueChangeFinished = {
                         dragging?.let { player.seekTo((it * total).roundToLong()); current = player.currentPosition }
                         dragging = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(34.dp))
+                    modifier = Modifier.fillMaxWidth().height(34.dp), interactionSource = sliderInteractions)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     GlyphButton(playGlyph, playLabel, Color.White, action = togglePlay)
                     val time = clock(dragging?.let { (it * total).roundToLong() } ?: current)

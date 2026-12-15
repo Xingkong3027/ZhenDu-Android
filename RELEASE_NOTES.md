@@ -1,21 +1,17 @@
 ## 简体中文
 
-- 「正在处理」右上角新增「取消全部」。确认后停止当前导出并取消排队任务，保留已完成的成品。取消时任务行立即显示进度状态，长时间扫描也可以中断。
-- 历史处理按完成时间倒序显示。待处理页增加相册导入、文件导入、全选和反选。压缩、截取、分割只同步到勾选的视频。
-- 导出进度按处理过的视频时长显示，输出大小独立更新。校验和保存阶段会显示当前状态。
-- CRF 和编码预设各有独立说明按钮，复制字幕移到高级选项。
-- 编辑预览默认暂停，从任务列表打开导出成品时自动播放。播放器支持显示内嵌软字幕、双击播放／暂停和按住边缘临时 2 倍速。
-- 支持批量导出和关闭压缩时的可选精确截取。兼容的 H.264 MP4 优先复制主体码流并按需重编码边界。整段重编码须单独允许。
+- **振动反馈**默认开启，遵循系统触觉设置。手动拖动滑块越过刻度或切换开关时会轻振。整批任务结束后轻敲两下，成功或失败都计入。整批手动取消时保持静默。
+- **设置**改为独立页面。「再次导入」下拉菜单可选每次询问、添加视频或移除现有待处理视频，默认每次询问。
+- **精确截取**新增问号说明按钮。满足解码条件的短片段可直接复制原码流。开启「必要时允许重编码所选区间」，可在无法安全拼接或系统无法识别拼接结果时生成兼容成品。保留边界拼接的成品也可从历史记录预览或分享。
+- **真机验证**在 iQOO Neo9S Pro+ 上，系统媒体库将同一段仅重编码边界的 AVC3 MP4 归为音频。开启重编码选项后生成的 AVC1 MP4 可在 vivo 内置相册中显示和播放。另有 7 项单元测试和 7 项真机自动化用例通过。
 
-下载 `ZhenDu-Android-0.4.3-arm64.apk`，适用于 Android 10 及以上的 ARM64 设备。应用内置简体中文和 English。[帧渡 Windows](https://github.com/Xingkong3027/ZhenDu)
+下载 `ZhenDu-Android-0.4.4-arm64.apk`，适用于 Android 10 及以上的 ARM64 设备，内置简体中文与 English。[帧渡 Windows](https://github.com/Xingkong3027/ZhenDu) · [FFmpeg 对应源码与构建说明](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)
 
 ## English
 
-- Cancel all in Processing stops the active export and cancels waiting jobs after confirmation. Finished videos stay in the gallery. The active row immediately shows that cancellation is underway, and long packet scans can be interrupted.
-- History shows the newest entries first. Pending includes Gallery and Files import, Select all and Invert selection. Sync compression, trim and split settings to checked videos only.
-- Export progress follows processed video time. Output size updates independently, and the app shows the current stage while checking and saving outputs.
-- CRF and encoder presets have separate help buttons. Copy subtitles has moved to Advanced options.
-- Editor previews open paused. Exported videos play automatically when opened from Tasks. The player supports embedded subtitles, double-tap play/pause and temporary 2× speed by holding either edge.
-- Batch exports and optional precise trim with compression disabled are available. For compatible H.264 MP4 inputs, precise trim copies the middle of the selected range and re-encodes boundaries as needed. Full re-encoding is a separate opt-in.
+- **Haptic feedback** is on by default and respects system settings. Dragging a slider across a tick or flipping a switch gives a light tap. The entire queue gives two short taps once it finishes, including when jobs fail. A fully cancelled queue stays silent.
+- **Settings** now has its own screen. The Repeat import menu lets you ask every time, append videos, or replace pending videos. The default is to ask.
+- **Precise trim** has a help button. Short ranges that can be decoded independently may be copied directly. Allow re-encoding the selected range to handle cuts that cannot be safely spliced or splices that the system media library cannot recognize. Saved splices can also be previewed or shared from History.
+- **Device verification** on an iQOO Neo9S Pro+ found that Android indexed an AVC3 MP4 with re-encoded boundaries as audio. Re-exporting the same range with the compatibility fallback produced an AVC1 MP4 that appeared and played in vivo Gallery. Seven unit tests and seven automated device tests also passed.
 
-Download `ZhenDu-Android-0.4.3-arm64.apk` for ARM64 devices running Android 10 or later. English and Simplified Chinese are included. [ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu)
+Download `ZhenDu-Android-0.4.4-arm64.apk` for ARM64 devices running Android 10 or later. English and Simplified Chinese are included. [ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu) · [Corresponding FFmpeg source and build instructions](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)

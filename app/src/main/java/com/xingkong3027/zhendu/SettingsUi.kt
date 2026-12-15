@@ -1,6 +1,8 @@
 package com.xingkong3027.zhendu
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.*
@@ -14,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.media3.exoplayer.ExoPlayer
@@ -43,8 +46,16 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
                 update { it.copy(crf = value) }
                 true
             }
-            Slider(spec.crf.coerceIn(range).toFloat(), { value -> update { it.copy(crf = value.roundToInt()) } },
-                valueRange = range.first.toFloat()..range.last.toFloat(), enabled = enabled)
+            val crf = spec.crf.coerceIn(range)
+            val crfInteractions = remember { MutableInteractionSource() }
+            val crfDragged by crfInteractions.collectIsDraggedAsState()
+            val crfTicks = rememberSliderTicks()
+            Slider(crf.toFloat(), { value ->
+                val next = value.roundToInt()
+                val spacing = maxOf(1, (range.last - range.first + 9) / 10).toFloat()
+                crfTicks?.changed(crfDragged, crf.toFloat(), next.toFloat(), spacing, range.first.toFloat())
+                update { it.copy(crf = next) }
+            }, valueRange = range.first.toFloat()..range.last.toFloat(), enabled = enabled, interactionSource = crfInteractions)
             if (spec.crf !in range) Text(tr("已使用输入值，超出滑块范围。", "Using the entered value outside the slider range."),
                 style = MaterialTheme.typography.bodySmall)
             val presetLabel = tr("编码预设", "Encoder preset")
@@ -142,26 +153,39 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
         SwitchRow(tr("启用 A/B 截取", "Enable A/B trim"), spec.trim, enabled) { value -> update { it.copy(trim = value) } }
         if (spec.trim) {
             if (!spec.compress) {
-                SwitchRow(tr("精确截取", "Precise trim"), spec.preciseTrim, enabled) { value ->
+                val preciseLabel = tr("精确截取", "Precise trim")
+                val preciseHelp = tr(
+                    "尽量只重编码边界，复制中间原始视频流。区间太短或没有可安全复制的关键帧时，可以允许仅重编码所选区间。部分手机相册无法识别混合拼接的视频，开启重编码选项可生成兼容成品。",
+                    "Encode the boundaries as needed and copy the original video between them. Allow re-encoding the selected range if it is too short or lacks safe keyframes. Some galleries cannot read mixed AVC streams. The re-encoding option can produce a compatible output.")
+                SwitchRow(preciseLabel, spec.preciseTrim, enabled, help = preciseHelp) { value ->
                     update { it.copy(preciseTrim = value) }
                 }
                 if (spec.preciseTrim) {
-                    Text(tr("尽量只重编码边界，复制中间原始视频流。", "Encode boundaries as needed and copy the original video between them."),
-                        style = MaterialTheme.typography.bodySmall)
-                    SwitchRow(tr("无法安全拼接时允许整段重编码", "Allow full re-encoding if the splice is unsafe"),
+                    SwitchRow(tr("必要时允许重编码所选区间", "Allow re-encoding the selected range when needed"),
                         spec.allowTrimReencode, enabled) { value -> update { it.copy(allowTrimReencode = value) } }
                 }
             }
+            val startInteractions = remember { MutableInteractionSource() }
+            val endInteractions = remember { MutableInteractionSource() }
+            val draggingStart by startInteractions.collectIsDraggedAsState()
+            val draggingEnd by endInteractions.collectIsDraggedAsState()
+            val ticks = rememberSliderTicks()
             RangeSlider((spec.startMs / source.duration.toFloat())..(spec.endMs / source.duration.toFloat()),
                 { range ->
                     val start = (range.start * source.duration).roundToLong().coerceIn(0, source.duration)
                     val end = (range.endInclusive * source.duration).roundToLong().coerceIn(0, source.duration)
                     if (end > start) {
+                        val spacing = maxOf(500f, source.duration / 20f)
+                        if (draggingStart) ticks?.changed(true, spec.startMs.toFloat(), start.toFloat(), spacing)
+                        if (draggingEnd) ticks?.changed(true, spec.endMs.toFloat(), end.toFloat(), spacing)
                         update { it.copy(startMs = start, endMs = end, throughEnd = if (end != spec.endMs) end == source.duration else it.throughEnd) }
                         player.pause()
                         player.seekTo((if (start != spec.startMs) start else end).coerceAtMost(source.duration - 1))
                     }
-                }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled)
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled,
+                startInteractionSource = startInteractions, endInteractionSource = endInteractions,
+                startThumb = { SliderDefaults.Thumb(startInteractions, enabled = enabled) },
+                endThumb = { SliderDefaults.Thumb(endInteractions, enabled = enabled) })
             NumberRow(tr("A 点（秒）", "A (seconds)"), compact(spec.startMs / 1000.0), "0 ≤ A < B", enabled) { raw ->
                 parseSeconds(raw)?.takeIf { it in 0 until spec.endMs }?.let { value -> update { it.copy(startMs = value) }; true } ?: false
             }
@@ -207,7 +231,7 @@ fun SplitPage(spec: ExportSpec, enabled: Boolean, update: ((ExportSpec) -> Expor
                     parseNumber(raw)?.takeIf { it in 1.0..4096.0 }?.let { value -> update { it.copy(sizeMiB = value) }; true } ?: false
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(spec.sizeSafe, { value -> update { it.copy(sizeSafe = value) } }, enabled = enabled)
+                    Checkbox(spec.sizeSafe, withFeedback { value -> update { it.copy(sizeSafe = value) } }, enabled = enabled)
                     Text(tr("保守处理并验证不超过目标大小", "Use a safety margin and verify the size limit"))
                 }
             }
@@ -219,7 +243,8 @@ fun SplitPage(spec: ExportSpec, enabled: Boolean, update: ((ExportSpec) -> Expor
 }
 
 @Composable
-fun PreferencesDialog(editor: VideoEditor, close: () -> Unit) {
+fun PreferencesScreen(editor: VideoEditor, close: () -> Unit) {
+    val view = LocalView.current
     var about by rememberSaveable { mutableStateOf(false) }
     var presetsExpanded by rememberSaveable { mutableStateOf(false) }
     var nameDialog by remember { mutableStateOf(false) }
@@ -227,36 +252,54 @@ fun PreferencesDialog(editor: VideoEditor, close: () -> Unit) {
     var remove by remember { mutableStateOf<SavedPreset?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
     val busy = editor.exporting || editor.loading
-    if (!about) AlertDialog(onDismissRequest = close, title = { Text(tr("设置", "Settings")) },
-        text = {
-            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                val labels = listOf(tr("自动选择", "System default"), "简体中文", "English")
-                Choice(tr("语言", "Language"), editor.language, Language.entries, { labels[it.ordinal] }, !busy, editor::changeLanguage)
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().navigationBarsPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                GlyphButton(Glyph.Back, tr("返回", "Back"), action = close)
+                Text(tr("设置", "Settings"), style = MaterialTheme.typography.titleLarge)
+            }
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SettingsCard {
+                    val labels = listOf(tr("自动选择", "System default"), "简体中文", "English")
+                    Choice(tr("语言", "Language"), editor.language, Language.entries, { labels[it.ordinal] }, !busy, editor::changeLanguage)
+                    val importLabels = listOf(tr("每次弹窗", "Ask every time"), tr("添加视频", "Add videos"), tr("移除现有", "Replace pending"))
+                    Choice(tr("再次导入", "Repeat import"),
+                        editor.importAction, ImportAction.entries, { importLabels[it.ordinal] }, !editor.loading,
+                        editor::changeImportAction)
+                    SwitchRow(tr("振动反馈", "Haptic feedback"), editor.hapticsEnabled, true, feedback = false) { enabled ->
+                        editor.changeHaptics(enabled)
+                        if (enabled) Haptics.click(view)
+                    }
+                }
+                SettingsCard {
+                    TextButton({ presetsExpanded = !presetsExpanded }, Modifier.fillMaxWidth()) {
+                        Text(if (presetsExpanded) tr("收起预设管理 ▴", "Hide presets ▴") else tr("展开预设管理 ▾", "Manage presets ▾"))
+                    }
+                    if (presetsExpanded) {
+                        TextButton({ rename = null; name = ""; nameDialog = true }, enabled = !busy) {
+                            Text(tr("保存当前配置", "Save current settings"))
+                        }
+                        for (preset in editor.savedPresets) {
+                            HorizontalDivider()
+                            Text(preset.name, style = MaterialTheme.typography.titleSmall)
+                            Row {
+                                TextButton({ editor.applyPreset(preset); close() }, enabled = !busy) { Text(tr("应用", "Apply")) }
+                                TextButton({ rename = preset; name = preset.name; nameDialog = true }, enabled = !busy) { Text(tr("重命名", "Rename")) }
+                                TextButton({ remove = preset }, enabled = !busy) { Text(tr("删除", "Delete")) }
+                            }
+                        }
+                    }
+                }
                 OutlinedButton({ about = true }, Modifier.fillMaxWidth()) {
                     ControlIcon(Glyph.Info)
                     Spacer(Modifier.width(8.dp))
                     Text(tr("关于", "About"))
                 }
-                HorizontalDivider()
-                TextButton({ presetsExpanded = !presetsExpanded }, Modifier.fillMaxWidth()) {
-                    Text(if (presetsExpanded) tr("收起预设管理 ▴", "Hide presets ▴") else tr("展开预设管理 ▾", "Manage presets ▾"))
-                }
-                if (presetsExpanded) {
-                TextButton({ rename = null; name = ""; nameDialog = true }, enabled = !busy) {
-                    Text(tr("保存当前配置", "Save current settings"))
-                }
-                for (preset in editor.savedPresets) {
-                    HorizontalDivider()
-                    Text(preset.name, style = MaterialTheme.typography.titleSmall)
-                    Row {
-                        TextButton({ editor.applyPreset(preset); close() }, enabled = !busy) { Text(tr("应用", "Apply")) }
-                        TextButton({ rename = preset; name = preset.name; nameDialog = true }, enabled = !busy) { Text(tr("重命名", "Rename")) }
-                        TextButton({ remove = preset }, enabled = !busy) { Text(tr("删除", "Delete")) }
-                    }
-                }
-                }
             }
-        }, confirmButton = { TextButton(close) { Text(tr("完成", "Done")) } })
+        }
+    }
     if (about) AboutDialog { about = false }
     if (nameDialog) {
         val valid = name.trim().isNotEmpty() && editor.savedPresets.none { it.name.equals(name.trim(), true) && it != rename }
@@ -314,8 +357,14 @@ private fun InlineNumber(label: String, value: String, placeholder: String, enab
 
 @Composable
 private fun IndexSlider(index: Int, size: Int, enabled: Boolean, change: (Int) -> Unit) {
-    Slider(index.toFloat().coerceAtLeast(0f), { change(it.roundToInt().coerceIn(0, size - 1)) },
-        valueRange = 0f..(size - 1).toFloat(), enabled = enabled, steps = size - 2)
+    val interactions = remember { MutableInteractionSource() }
+    val dragging by interactions.collectIsDraggedAsState()
+    val ticks = rememberSliderTicks()
+    Slider(index.toFloat().coerceAtLeast(0f), {
+        val next = it.roundToInt().coerceIn(0, size - 1)
+        ticks?.changed(dragging, index.toFloat(), next.toFloat(), 1f)
+        change(next)
+    }, valueRange = 0f..(size - 1).toFloat(), enabled = enabled, steps = size - 2, interactionSource = interactions)
 }
 
 @Composable
@@ -323,8 +372,9 @@ private fun <T> Choice(label: String, value: T, choices: List<T>, title: (T) -> 
     var expanded by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()) {
         OutlinedButton({ expanded = true }, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(label)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f))
                 Text(title(value) + " ▾")
             }
         }
@@ -347,10 +397,12 @@ fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+private fun SwitchRow(label: String, checked: Boolean, enabled: Boolean, feedback: Boolean = true, help: String? = null,
+                      change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Switch(checked, change, enabled = enabled)
+        if (help != null) SettingHelp(label, help)
+        Switch(checked, if (feedback) withFeedback(change) else change, enabled = enabled)
     }
 }
 

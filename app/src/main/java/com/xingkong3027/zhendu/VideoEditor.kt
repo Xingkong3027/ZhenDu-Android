@@ -25,6 +25,8 @@ import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import com.arthenica.ffmpegkit.SessionState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -32,6 +34,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
@@ -44,10 +48,21 @@ data class Source(val uri: Uri, val name: String, val duration: Long, val width:
                   val origin: Uri = uri)
 data class Output(val uri: Uri, val name: String, val bytes: Long, val durationMs: Long, val mime: String)
 
-class VideoEditor @JvmOverloads constructor(private val app: Application, queueFilename: String = "video-jobs.json") : AndroidViewModel(app) {
+class VideoEditor @JvmOverloads constructor(
+    private val app: Application,
+    queueFilename: String = "video-jobs.json",
+    private val completionFeedback: (Application) -> Unit = Haptics::success
+) : AndroidViewModel(app) {
     val settings = EditorSettings(app)
     var language by mutableStateOf(settings.language)
         private set
+    var hapticsEnabled by mutableStateOf(settings.hapticsEnabled)
+        private set
+    var importAction by mutableStateOf(settings.importAction)
+        private set
+    var importPromptCount by mutableStateOf(0)
+        private set
+    private var importDecision: CompletableDeferred<ImportAction?>? = null
     val english get() = settings.english
     var savedPresets by mutableStateOf(settings.readPresets())
         private set
@@ -81,6 +96,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
     private val queueStore = QueueStore(app, queueFilename)
     private val snapshots = Channel<List<VideoJob>>(Channel.CONFLATED)
     private val imports = Channel<List<Uri>>(Channel.UNLIMITED)
+    private val sourceAccess = Mutex()
     var jobs by mutableStateOf<List<VideoJob>>(emptyList())
         private set
     var activeId by mutableStateOf<String?>(null)
@@ -111,7 +127,16 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
             }
             if (restored != jobs) persist()
             if (source == null) drafts.firstOrNull()?.let { select(it.id) }
-            for (uris in imports) importVideos(uris)
+            for (uris in imports) {
+                loading = true
+                try {
+                    val action = if (drafts.isEmpty()) ImportAction.Add else importAction
+                    val resolved = if (action == ImportAction.Ask) askHowToImport(uris.size) else action
+                    if (resolved != null) importVideos(uris, replace = resolved == ImportAction.Replace)
+                } finally {
+                    loading = false
+                }
+            }
         }
     }
 
@@ -149,36 +174,62 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         imports.trySend(uris.distinct())
     }
 
-    private suspend fun importVideos(uris: List<Uri>) {
-        loading = true
+    fun decideImport(action: ImportAction?) {
+        importDecision?.complete(action)
+    }
+
+    private suspend fun askHowToImport(count: Int): ImportAction? {
+        val decision = CompletableDeferred<ImportAction?>()
+        importDecision = decision
+        importPromptCount = count
+        return try {
+            decision.await()
+        } finally {
+            importPromptCount = 0
+            importDecision = null
+        }
+    }
+
+    private suspend fun importVideos(uris: List<Uri>, replace: Boolean) {
         importMessage = t("正在读取视频…", "Reading videos…")
         val defaults = settings.readSpec()
         var failed = 0
-        var added = 0
-        try {
-            for (uri in uris) {
-                if (jobs.any { it.source.origin == uri && it.state in setOf(QueueState.Draft, QueueState.Queued, QueueState.Running) }) continue
-                val id = UUID.randomUUID().toString()
-                try {
-                    val source = withContext(Dispatchers.IO) { importSource(id, uri) }
-                    jobs = jobs + VideoJob(id, source, defaults.copy(trim = false, startMs = 0, endMs = source.duration,
-                        preciseTrim = false, allowTrimReencode = false))
-                    added++
-                    persist()
-                    if (activeId == null) select(id)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    failed++
-                    Log.w("ZhenDu", "Cannot read video", error)
-                }
+        val incoming = mutableListOf<VideoJob>()
+        val previousDrafts = drafts.associateBy { it.source.origin }
+        for (uri in uris) {
+            val existing = previousDrafts[uri]
+            if (existing != null) {
+                if (replace) incoming += existing.copy(selected = true)
+                continue
             }
-            importMessage = when {
-                failed > 0 -> t("已导入 $added 个视频，$failed 个无法读取。", "Imported $added videos. Could not read $failed.")
-                added == 0 -> t("所选视频已在列表中。", "The selected videos are already in the list.")
-                else -> ""
+            if (runningJobs.any { it.source.origin == uri }) continue
+            val id = UUID.randomUUID().toString()
+            try {
+                val source = withContext(Dispatchers.IO) { sourceAccess.withLock { importSource(id, uri) } }
+                incoming += VideoJob(id, source, defaults.copy(trim = false, startMs = 0, endMs = source.duration,
+                    preciseTrim = false, allowTrimReencode = false))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failed++
+                Log.w("ZhenDu", "Cannot read video", error)
             }
-        } finally { loading = false }
+        }
+        if (incoming.isNotEmpty()) {
+            val replaced = if (replace) drafts else emptyList()
+            jobs = (if (replace) jobs.filterNot { it.state == QueueState.Draft } else jobs) + incoming
+            persist()
+            if (activeId == null || replace) selectNext()
+            val unused = unusedSources(replaced)
+            if (unused.isNotEmpty()) withContext(Dispatchers.IO) {
+                sourceAccess.withLock { unused.forEach(::releaseSource) }
+            }
+        }
+        importMessage = when {
+            failed > 0 -> t("已导入 ${incoming.size} 个视频，$failed 个无法读取。", "Imported ${incoming.size} videos. Could not read $failed.")
+            incoming.isEmpty() -> t("所选视频已在列表中。", "The selected videos are already in the list.")
+            else -> ""
+        }
     }
 
     private fun importSource(id: String, uri: Uri): Source {
@@ -263,6 +314,16 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         if (!exporting) status = ""
     }
 
+    fun changeHaptics(enabled: Boolean) {
+        settings.hapticsEnabled = enabled
+        hapticsEnabled = enabled
+    }
+
+    fun changeImportAction(action: ImportAction) {
+        settings.importAction = action
+        importAction = action
+    }
+
     fun setRange(min: Int, max: Int) {
         settings.saveCrfRange(spec.codec, min, max)
         crfRange = min..max
@@ -336,6 +397,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
     }
 
     fun removeDraft(id: String) {
+        if (loading) return
         val removed = drafts.firstOrNull { it.id == id } ?: return
         removeJobs(listOf(removed))
         if (activeId == id) selectNext()
@@ -349,6 +411,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
     }
 
     fun clearHistory() {
+        if (loading) return
         removeJobs(history)
     }
 
@@ -356,9 +419,15 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         val ids = removed.mapTo(hashSetOf(), VideoJob::id)
         jobs = jobs.filterNot { it.id in ids }
         persist()
+        val unused = unusedSources(removed)
+        if (unused.isNotEmpty()) viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            sourceAccess.withLock { withContext(Dispatchers.IO) { unused.forEach(::releaseSource) } }
+        }
+    }
+
+    private fun unusedSources(removed: List<VideoJob>): List<Source> {
         val stillUsed = jobs.mapTo(hashSetOf()) { it.source.uri }
-        removed.map { it.source }.distinctBy(Source::uri)
-            .filterNot { it.uri in stillUsed }.forEach(::releaseSource)
+        return removed.map { it.source }.distinctBy(Source::uri).filterNot { it.uri in stillUsed }
     }
 
     fun resetDraftSpecs() {
@@ -372,12 +441,10 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
     }
 
     private fun releaseSource(source: Source) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (source.uri.scheme == "file") {
-                val file = source.uri.path?.let(::File)
-                if (file?.parentFile == importedFiles) file.delete()
-            } else runCatching { app.contentResolver.releasePersistableUriPermission(source.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        }
+        if (source.uri.scheme == "file") {
+            val file = source.uri.path?.let(::File)
+            if (file?.parentFile == importedFiles) file.delete()
+        } else runCatching { app.contentResolver.releasePersistableUriPermission(source.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     }
 
     suspend fun thumbnail(source: Source): Bitmap? = withContext(Dispatchers.IO) {
@@ -400,6 +467,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
     }
 
     fun retry(id: String) {
+        if (loading) return
         val item = history.firstOrNull { it.id == id && it.state != QueueState.Done } ?: return
         val draft = item.copy(id = UUID.randomUUID().toString(), state = QueueState.Draft, selected = true, submitted = 0,
             finished = 0, progress = null, bytes = 0, parts = 0, message = "", error = "", outputs = emptyList())
@@ -422,14 +490,16 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         exporting = true
         viewModelScope.launch {
             val completed = mutableListOf<Output>()
+            var hasFinishedJob = false
             try {
                 while (true) {
                     val job = runningJobs.firstOrNull { it.state == QueueState.Queued } ?: break
-                    exportJob(job)
+                    if (exportJob(job)) hasFinishedJob = true
                     completed += outputs
                 }
                 outputs = completed
                 completion = completed.isNotEmpty()
+                if (hasFinishedJob && hapticsEnabled) completionFeedback(app)
             } finally {
                 workerRunning = false
                 exporting = false
@@ -437,7 +507,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         }
     }
 
-    private suspend fun exportJob(job: VideoJob) {
+    private suspend fun exportJob(job: VideoJob): Boolean {
         val input = job.source
         val options = job.spec
         exporting = true
@@ -452,7 +522,7 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
         stopRequested.set(false)
         changeJob(job.id) { it.copy(state = QueueState.Running, message = status) }
             var directory: File? = null
-            try {
+            return try {
                 directory = withContext(Dispatchers.IO) {
                     java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "zhendu-").toFile()
                 }
@@ -495,7 +565,8 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
                     withContext(Dispatchers.IO) {
                         PreciseTrim(::checkRunning, { runPlan(it, position) }, ::inspect, packetProbe::write).prepare(local, inputProbe, options, task,
                             extension in setOf("mp4", "mov", "m4v") &&
-                                input.name.substringAfterLast('.').lowercase() in setOf("mp4", "m4v", "mov"))
+                                input.name.substringAfterLast('.').lowercase() in setOf("mp4", "m4v", "mov"),
+                            ::systemRecognizesVideo)
                     }
                 } else null
                 val tag = "avc3".takeIf { prepared?.mode == PreparedTrim.Mode.Smart }
@@ -640,6 +711,9 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
                     it.copy(message = status, bytes = files.sumOf { pair -> pair.first.length() }, parts = files.size)
                 }
                 val published = withContext(Dispatchers.IO) { publish(files, options.split) }
+                val missingFromGallery = prepared?.mode == PreparedTrim.Mode.Smart && withContext(Dispatchers.IO) {
+                    published.any { !isIndexedAsVideo(it.uri) }
+                }
                 if (stopRequested.get()) {
                     withContext(Dispatchers.IO) {
                         published.forEach { runCatching { app.contentResolver.delete(it.uri, null, null) } }
@@ -647,14 +721,19 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
                     checkRunning()
                 }
                 outputs = published
-                status = t("已保存到相册 · ${outputs.size} 个视频", "Saved to gallery · ${outputs.size} videos")
+                status = if (missingFromGallery) {
+                    t("已保存到「帧渡」文件夹 · 系统相册可能无法识别。可在历史记录中预览或分享。",
+                        "Saved to the ZhenDu folder · the gallery may not recognize this format. Preview or share it from History.")
+                } else t("已保存到相册 · ${outputs.size} 个视频", "Saved to gallery · ${outputs.size} videos")
                 changeJob(job.id) { it.copy(state = QueueState.Done, progress = 100, bytes = outputs.sumOf(Output::bytes),
                     parts = outputs.size, outputs = outputs, message = listOf(status, trimMode, warning)
                         .filter(String::isNotBlank).joinToString(" · "), finished = System.currentTimeMillis()) }
+                true
             } catch (cancelled: CancellationException) {
                 status = t("已取消导出。", "Export cancelled.")
                 changeJob(job.id, change = ::cancelledJob)
                 if (!stopRequested.get()) throw cancelled
+                false
             } catch (error: Exception) {
                 if (!stopRequested.get()) Log.w("ZhenDu", "Export failed", error)
                 status = if (stopRequested.get()) t("已取消导出。", "Export cancelled.")
@@ -674,10 +753,12 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
             }
     }
 
-    private fun failedJob(id: String, error: Throwable) {
-        changeJob(id) { if (stopRequested.get()) cancelledJob(it) else it.copy(state = QueueState.Failed,
+    private fun failedJob(id: String, error: Throwable): Boolean {
+        val failed = !stopRequested.get()
+        changeJob(id) { if (!failed) cancelledJob(it) else it.copy(state = QueueState.Failed,
             message = status, error = listOf(status, error.message.orEmpty(), exportDetail).filter(String::isNotBlank)
                 .distinct().joinToString("\n\n"), finished = System.currentTimeMillis()) }
+        return failed
     }
 
     fun dismissCompletion() {
@@ -745,6 +826,26 @@ class VideoEditor @JvmOverloads constructor(private val app: Application, queueF
             video.optString("sample_aspect_ratio"), rotation,
             streams.filter { it.optString("codec_type") == "subtitle" }.associate { it.getInt("index") to it.optString("codec_name") })
     }
+
+    private fun systemRecognizesVideo(file: File): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+        } catch (error: RuntimeException) {
+            Log.d("ZhenDu", "System media reader could not identify the precise trim output", error)
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun isIndexedAsVideo(uri: Uri): Boolean = runCatching {
+        val column = MediaStore.Files.FileColumns.MEDIA_TYPE
+        app.contentResolver.query(uri, arrayOf(column), null, null, null)?.use {
+            it.moveToFirst() && it.getInt(0) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+        } ?: true
+    }.getOrDefault(true)
 
     private fun publish(files: List<Pair<File, Long>>, split: Boolean): List<Output> {
         val resolver = app.contentResolver

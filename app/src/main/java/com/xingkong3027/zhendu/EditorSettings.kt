@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class Language { Auto, Chinese, English }
+enum class ImportAction { Ask, Add, Replace }
 data class SavedPreset(val name: String, val spec: ExportSpec)
 
 class EditorSettings(context: Context) {
@@ -13,6 +14,14 @@ class EditorSettings(context: Context) {
     var language: Language
         get() = readEnum(preferences.getString("language", null), Language.Auto)
         set(value) { preferences.edit().putString("language", value.name).apply() }
+
+    var hapticsEnabled: Boolean
+        get() = preferences.getBoolean("haptics-enabled", true)
+        set(value) { preferences.edit().putBoolean("haptics-enabled", value).apply() }
+
+    var importAction: ImportAction
+        get() = readEnum(preferences.getString("import-action", null), ImportAction.Ask)
+        set(value) { preferences.edit().putString("import-action", value.name).apply() }
 
     val english: Boolean
         get() = when (language) {

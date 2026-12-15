@@ -19,13 +19,20 @@ class ExportDeviceTest {
     private val preferences get() = InstrumentationRegistry.getInstrumentation().targetContext
         .getSharedPreferences("editor-v1", Context.MODE_PRIVATE)
     private var previousSpec: String? = null
+    private var previousImportAction: String? = null
+    private var previousHaptics: Boolean? = null
 
     @Before fun rememberEditorSpec() {
         previousSpec = preferences.getString("last", null)
+        previousImportAction = preferences.getString("import-action", null)
+        previousHaptics = preferences.getBoolean("haptics-enabled", true).takeIf { preferences.contains("haptics-enabled") }
+        preferences.edit().remove("import-action").putBoolean("haptics-enabled", false).commit()
     }
 
     @After fun restoreEditorSpec() {
-        preferences.edit().putString("last", previousSpec).commit()
+        val edit = preferences.edit().putString("last", previousSpec).putString("import-action", previousImportAction)
+        previousHaptics?.let { edit.putBoolean("haptics-enabled", it) } ?: edit.remove("haptics-enabled")
+        edit.commit()
     }
 
     @Test fun addPickerFixture() {
@@ -87,6 +94,81 @@ class ExportDeviceTest {
         onMain { editor.accept(shared + shared.first()) }
         waitUntil { !editor.loading }
         assertEquals(2, onMain { editor.drafts.size })
+    }
+
+    @Test fun repeatImportCanAskAppendReplaceOrCancel() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val first = app.filesDir.resolve("zhendu-test-short-batch.mp4")
+        val second = app.filesDir.resolve("zhendu-test-batch-third.mp4")
+        val missing = app.filesDir.resolve("zhendu-missing-import-fixture.mp4")
+        assertTrue(first.isFile && second.isFile)
+        val editor = onMain { newEditor(app) }
+        assertEquals(ImportAction.Ask, onMain { editor.importAction })
+        onMain { editor.choose(Uri.fromFile(first)) }
+        waitUntil { !editor.loading }
+        val original = onMain { editor.drafts.single() }
+
+        onMain { editor.choose(Uri.fromFile(second)) }
+        waitUntil { editor.importPromptCount == 1 }
+        onMain { editor.decideImport(null) }
+        waitUntil { !editor.loading }
+        assertEquals(listOf(original), onMain { editor.drafts })
+
+        onMain { editor.choose(Uri.fromFile(second)) }
+        waitUntil { editor.importPromptCount == 1 }
+        onMain { editor.decideImport(ImportAction.Add) }
+        waitUntil { !editor.loading }
+        assertEquals(listOf(first.name, second.name), onMain { editor.drafts.map { it.source.name } })
+
+        onMain { editor.changeImportAction(ImportAction.Replace); editor.choose(Uri.fromFile(missing)) }
+        waitUntil { !editor.loading }
+        assertEquals(2, onMain { editor.drafts.size })
+        onMain { editor.choose(Uri.fromFile(second)) }
+        waitUntil { !editor.loading }
+        assertEquals(second.name, onMain { editor.drafts.single().source.name })
+
+        onMain { editor.changeImportAction(ImportAction.Add); editor.choose(Uri.fromFile(first)) }
+        waitUntil { !editor.loading }
+        assertEquals(listOf(second.name, first.name), onMain { editor.drafts.map { it.source.name } })
+        assertTrue(first.isFile && second.isFile)
+        assertEquals(ImportAction.Add, onMain { EditorSettings(app).importAction })
+        onMain { editor.changeHaptics(true) }
+        assertTrue(EditorSettings(app).hapticsEnabled)
+    }
+
+    @Test fun batchFeedbackPlaysOnceForMixedAndFailedBatches() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val first = Uri.fromFile(app.filesDir.resolve("zhendu-test-short-batch.mp4"))
+        val second = Uri.fromFile(app.filesDir.resolve("zhendu-test-batch-third.mp4"))
+        var feedback = 0
+        val editor = onMain { VideoEditor(app, "test-queue-${UUID.randomUUID()}.json") { feedback++ } }
+        val good = ExportSpec(compress = false)
+        val invalid = ExportSpec(compress = false, container = Container.WebM)
+        fun run(vararg entries: Pair<Uri, ExportSpec>): List<QueueState> {
+            onMain { editor.accept(entries.map { it.first }) }
+            waitUntil { !editor.loading }
+            val submitted = onMain {
+                val drafts = editor.drafts
+                drafts.zip(entries).forEach { (job, entry) -> editor.select(job.id); editor.update { entry.second } }
+                editor.export()
+                drafts.map { it.id }
+            }
+            waitUntil { !editor.exporting }
+            return onMain { submitted.map { id -> editor.history.first { it.id == id }.state } }
+        }
+        try {
+            assertEquals(listOf(QueueState.Done), run(first to good))
+            assertEquals(0, onMain { feedback })
+            onMain { editor.changeHaptics(true) }
+            assertEquals(listOf(QueueState.Done, QueueState.Failed), run(first to good, second to invalid))
+            assertEquals(1, onMain { feedback })
+            assertEquals(listOf(QueueState.Failed), run(second to invalid))
+            assertEquals(2, onMain { feedback })
+        } finally {
+            onMain { editor.history }.flatMap { it.outputs }.forEach {
+                runCatching { app.contentResolver.delete(it.uri, null, null) }
+            }
+        }
     }
 
     @Test fun compareExports() {
@@ -369,16 +451,21 @@ class ExportDeviceTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val source = File(app.filesDir, "zhendu-precise-fixture.mp4")
         assertTrue(source.isFile)
+        val prefixSource = File(app.cacheDir, "zhendu-prefix-${UUID.randomUUID()}.mp4")
+        val prefixFixture = FFmpegKit.executeWithArguments(arrayOf("-y", "-i", source.absolutePath,
+            "-t", "3", "-an", "-c:v", "libx264", "-bf", "0", "-g", "60", "-sc_threshold", "0", prefixSource.absolutePath))
+        assertTrue(ReturnCode.isSuccess(prefixFixture.returnCode))
         val editor = onMain { newEditor(app) }
         val trim = ExportSpec(compress = false, trim = true, startMs = 2317, endMs = 9683, preciseTrim = true, throughEnd = false)
         val cases = mapOf(
             "aligned" to trim.copy(startMs = 4000, endMs = 8000),
+            "short-prefix" to trim.copy(startMs = 2000, endMs = 2500),
             "timed" to trim.copy(split = true, splitMode = SplitMode.Duration, segmentMs = 2000),
             "size" to trim.copy(split = true, splitMode = SplitMode.Size, sizeMiB = 1.0),
             "fallback" to trim.copy(endMs = 2683, allowTrimReencode = true)
         )
         for ((name, spec) in cases) {
-            onMain { editor.choose(Uri.fromFile(source)) }
+            onMain { editor.choose(Uri.fromFile(if (name == "short-prefix") prefixSource else source)) }
             waitUntil { !editor.loading }
             onMain { editor.update { spec }; editor.export() }
             waitUntil { !editor.exporting }
@@ -387,10 +474,49 @@ class ExportDeviceTest {
                 assertEquals("$name: ${job.error}", QueueState.Done, job.state)
                 assertEquals(name, when (name) { "timed" -> 3; "size" -> 2; else -> 1 }, job.outputs.size)
                 if (name == "size") assertTrue(job.outputs.all { it.bytes <= 1048576 })
+                if (name == "short-prefix") {
+                    assertTrue(job.message, job.message.contains("精确流复制") || job.message.contains("Precise stream copy"))
+                    assertTrue(job.outputs.single().durationMs in 490..510)
+                }
                 job.outputs.forEachIndexed { part, output ->
                     copyOutput(app, output, File(app.filesDir, "zhendu-precise-$name-$part.mp4"))
                 }
             } finally { job.outputs.forEach { app.contentResolver.delete(it.uri, null, null) } }
+        }
+        prefixSource.delete()
+    }
+
+    @Test fun preciseTrimCanUseGalleryCompatibleFallbackWhenAllowed() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val source = app.filesDir.resolve("zhendu-precise-fixture.mp4")
+        assertTrue(source.isFile)
+        val editor = onMain { newEditor(app) }
+        val spec = ExportSpec(compress = false, trim = true, startMs = 2317, endMs = 9683, throughEnd = false, preciseTrim = true)
+        try {
+            for (fallback in listOf(false, true)) {
+                onMain { editor.choose(Uri.fromFile(source)) }
+                waitUntil { !editor.loading }
+                onMain { editor.update { spec.copy(allowTrimReencode = fallback) }; editor.export() }
+                waitUntil { !editor.exporting }
+                val job = onMain { editor.history.first() }
+                assertEquals(job.error, QueueState.Done, job.state)
+                val output = job.outputs.single()
+                assertTrue(output.durationMs in 7300..7500)
+                val column = MediaStore.Files.FileColumns.MEDIA_TYPE
+                val type = app.contentResolver.query(output.uri, arrayOf(column), null, null, null)!!.use {
+                    assertTrue(it.moveToFirst()); it.getInt(0)
+                }
+                copyOutput(app, output, File(app.filesDir, "test-gallery-precise-$fallback.mp4"))
+                println("ZHENDU_GALLERY fallback=$fallback type=$type message=${job.message}")
+                if (fallback) assertEquals(MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO, type)
+                else if (type != MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
+                    assertTrue(job.message, job.message.contains("无法识别") || job.message.contains("may not recognize"))
+                }
+            }
+        } finally {
+            onMain { editor.history }.flatMap { it.outputs }.forEach {
+                runCatching { app.contentResolver.delete(it.uri, null, null) }
+            }
         }
     }
 

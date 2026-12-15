@@ -5,12 +5,13 @@ import java.io.RandomAccessFile
 import kotlin.math.abs
 
 internal data class PreparedTrim(val video: File, val start: Double, val length: Double, val mode: Mode) {
-    enum class Mode { Copy, Smart, Reencoded }
+    enum class Mode { Copy, Smart, Reencoded, GalleryCompatible }
 
     fun label(en: Boolean) = when (mode) {
         Mode.Copy -> choose(en, "精确流复制", "Precise stream copy")
         Mode.Smart -> choose(en, "仅重编码边界", "Boundary-only encoding")
         Mode.Reencoded -> choose(en, "所选区间已重编码", "Selected range re-encoded")
+        Mode.GalleryCompatible -> choose(en, "所选区间已重编码以兼容系统相册", "Selected range re-encoded for gallery compatibility")
     }
 }
 
@@ -51,7 +52,8 @@ internal class PreciseTrim(private val check: () -> Unit, private val run: (Ffmp
         return false
     }
 
-    fun prepare(source: File, info: VideoProbe, spec: ExportSpec, directory: File, canSplice: Boolean): PreparedTrim {
+    fun prepare(source: File, info: VideoProbe, spec: ExportSpec, directory: File, canSplice: Boolean,
+                galleryRecognizesVideo: (File) -> Boolean): PreparedTrim {
         val origin = info.startTime
         val start = spec.startMs / 1000.0 + origin
         val end = minOf(spec.endMs / 1000.0, info.videoDuration) + origin
@@ -60,10 +62,14 @@ internal class PreciseTrim(private val check: () -> Unit, private val run: (Ffmp
         val shots = mutableListOf<Double>()
         val idrs = mutableListOf<Double>()
         var endIsKey = false
+        var pastEndInDecodeOrder = false
+        var prefixIsIndependent = true
         RandomAccessFile(source, "r").use { raw ->
             readPackets(source, info.streamIndex) { packet ->
                 val selected = packet.pts >= start - epsilon && packet.pts < end - epsilon
                 if (selected) shots += packet.pts
+                if (packet.pts >= end - epsilon) pastEndInDecodeOrder = true
+                if (selected && pastEndInDecodeOrder) prefixIsIndependent = false
                 if (canSplice && info.nalLength in setOf(1, 2, 4) && packet.key &&
                     (selected || abs(packet.pts - end) < epsilon) && isIdr(raw, packet, info.nalLength)) {
                     if (selected) idrs += packet.pts else endIsKey = true
@@ -112,12 +118,16 @@ internal class PreciseTrim(private val check: () -> Unit, private val run: (Ffmp
         }
 
         val folder = File(directory, "precise").apply { mkdir() }
-        try {
-            check(supported && idrs.isNotEmpty()) { "Standalone H.264 IDR frames or a compatible MP4 stream are required." }
+        val spliced = try {
+            check(supported) { "The source stream is outside the supported H.264 MP4 splice formats." }
+            check(idrs.isNotEmpty()) { "No independent H.264 keyframe was found in the selected range." }
             val headEnd = idrs.min()
             val tailStart = if (endIsKey || end >= sourceEnd - epsilon) end else idrs.max()
             val head = selected.count { it < headEnd - epsilon }
-            val middle = selected.count { it >= headEnd - epsilon && it < tailStart - epsilon }
+            // Inside a single GOP, an IDR-aligned prefix may also be cut without re-encoding.
+            // The final verification rejects a prefix whose B-frame dependencies cross the cut.
+            val copyEnd = if (head == 0 && tailStart == headEnd && prefixIsIndependent) end else tailStart
+            val middle = selected.count { it >= headEnd - epsilon && it < copyEnd - epsilon }
             val tail = selected.size - head - middle
             check(middle > 0) { "No complete independently decodable GOP is available to copy." }
             val parts = mutableListOf<File>()
@@ -134,25 +144,30 @@ internal class PreciseTrim(private val check: () -> Unit, private val run: (Ffmp
                 }
             }
             verify(joined)
-            return PreparedTrim(joined, first - origin, length, if (parts.size > 1) PreparedTrim.Mode.Smart else PreparedTrim.Mode.Copy)
+            PreparedTrim(joined, first - origin, length, if (parts.size > 1) PreparedTrim.Mode.Smart else PreparedTrim.Mode.Copy)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             if (!spec.allowTrimReencode) throw EditorError(
                 "无法安全完成精确拼接。可允许整段重编码，或关闭精确截取。\n${error.message.orEmpty()}",
                 "Could not produce a safe precise splice. Allow full re-encoding or turn off precise trim.\n${error.message.orEmpty()}")
-            val encoder = when (info.videoCodec) {
-                "h264" -> Codec.H264.encoder
-                "hevc" -> Codec.HEVC.encoder
-                "vp9" -> Codec.VP9.encoder
-                "av1" -> Codec.AV1.encoder
-                else -> throw EditorError("此源编码暂不支持精确截取重编码，请开启压缩并选择输出编码。",
-                    "Enable compression and choose an output codec for this source.")
-            }
-            val encoded = File(folder, "encoded.mkv")
-            render(encoded, first, selected.size, encoder)
-            verify(encoded)
-            return PreparedTrim(encoded, first - origin, length, PreparedTrim.Mode.Reencoded)
+            null
         }
+        val needsGalleryEncode = spliced?.mode == PreparedTrim.Mode.Smart && spec.allowTrimReencode &&
+            !galleryRecognizesVideo(spliced.video)
+        if (spliced != null && !needsGalleryEncode) return spliced
+        val encoder = when (info.videoCodec) {
+            "h264" -> Codec.H264.encoder
+            "hevc" -> Codec.HEVC.encoder
+            "vp9" -> Codec.VP9.encoder
+            "av1" -> Codec.AV1.encoder
+            else -> throw EditorError("此源编码暂不支持精确截取重编码，请开启压缩并选择输出编码。",
+                "Enable compression and choose an output codec for this source.")
+        }
+        val encoded = File(folder, "encoded.mkv")
+        render(encoded, first, selected.size, encoder, boundary = needsGalleryEncode)
+        verify(encoded)
+        return PreparedTrim(encoded, first - origin, length,
+            if (needsGalleryEncode) PreparedTrim.Mode.GalleryCompatible else PreparedTrim.Mode.Reencoded)
     }
 }

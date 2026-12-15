@@ -5,6 +5,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FfmpegPlanTest {
+    @Test fun tickChangesOnlyWhenCrossingAnInterval() {
+        assertFalse(crossesTick(0.011f, 0.018f, 0.05f))
+        assertTrue(crossesTick(0.049f, 0.05f, 0.05f))
+        assertTrue(crossesTick(0.051f, 0.049f, 0.05f))
+        assertFalse(crossesTick(19f, 20f, 3f, 18f))
+        assertTrue(crossesTick(20f, 21f, 3f, 18f))
+    }
     @Test fun progressTracksMediaTimeAndLeavesFinalizationIndeterminate() {
         assertEquals(25L, exportProgress(2500.0, 10000.0))
         assertEquals(80L, exportProgress(8000.0, 10000.0))
