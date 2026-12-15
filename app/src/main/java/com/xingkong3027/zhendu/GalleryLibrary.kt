@@ -43,6 +43,11 @@ internal data class GalleryLibrary(val videos: List<GalleryVideo>, val albums: L
 
 internal val galleryCollection: Uri get() = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
 
+internal fun gallerySortTime(takenMillis: Long, modifiedMillis: Long, addedMillis: Long): Long =
+    takenMillis.takeIf { it > 0 }
+        ?: modifiedMillis.takeIf { it > 0 }
+        ?: addedMillis.coerceAtLeast(0)
+
 internal suspend fun queryGallery(resolver: ContentResolver): GalleryLibrary = galleryIo { signal ->
     val columns = arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME,
         MediaStore.Video.Media.DURATION, MediaStore.Video.Media.DATE_TAKEN, MediaStore.Video.Media.DATE_ADDED,
@@ -58,8 +63,8 @@ internal suspend fun queryGallery(resolver: ContentResolver): GalleryLibrary = g
                 val path = it.getString(9).orEmpty().trimEnd('/')
                 val folder = "$volume:${path.ifEmpty { it.getString(6).orEmpty() }}"
                 val modified = it.getLong(5) * 1000
-                val date = it.getLong(3).takeIf { value -> value > 0 }
-                    ?: (it.getLong(4) * 1000).takeIf { value -> value > 0 } ?: modified
+                // A migration can give many older clips the same date added.
+                val date = gallerySortTime(it.getLong(3), modified, it.getLong(4) * 1000)
                 add(GalleryVideo(uri, it.getString(1).orEmpty(), it.getLong(2), date, modified, folder,
                     it.getString(7).orEmpty().ifBlank { path.substringAfterLast('/') }, path))
             }
