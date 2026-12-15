@@ -7,6 +7,7 @@ import org.json.JSONObject
 
 enum class Language { Auto, Chinese, English }
 enum class ImportAction { Ask, Add, Replace }
+enum class GalleryPicker { Auto, System, BuiltIn }
 data class SavedPreset(val name: String, val spec: ExportSpec)
 
 class EditorSettings(context: Context) {
@@ -22,6 +23,14 @@ class EditorSettings(context: Context) {
     var importAction: ImportAction
         get() = readEnum(preferences.getString("import-action", null), ImportAction.Ask)
         set(value) { preferences.edit().putString("import-action", value.name).apply() }
+
+    var galleryPicker: GalleryPicker
+        get() = readEnum(preferences.getString("gallery-picker", null), GalleryPicker.Auto)
+        set(value) { preferences.edit().putString("gallery-picker", value.name).apply() }
+
+    var interfaceMotion: Boolean
+        get() = preferences.getBoolean("interface-motion", true)
+        set(value) { preferences.edit().putBoolean("interface-motion", value).apply() }
 
     val english: Boolean
         get() = when (language) {

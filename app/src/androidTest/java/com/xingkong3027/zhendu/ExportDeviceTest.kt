@@ -136,6 +136,58 @@ class ExportDeviceTest {
         assertTrue(EditorSettings(app).hapticsEnabled)
     }
 
+    @Test fun inAppGalleryGroupsVideosAndImportsInSelectionOrderWithoutCopying() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
+        val resolver = app.contentResolver
+        val source = app.filesDir.resolve("zhendu-test-short-batch.mp4")
+        assertTrue(source.isFile)
+        val folder = "Movies/ZhenDu-Gallery-Test-${UUID.randomUUID()}"
+        val testUris = mutableListOf<Uri>()
+        val queueFilename = "test-queue-${UUID.randomUUID()}.json"
+        val editor = onMain { VideoEditor(app, queueFilename) }
+        try {
+            val times = listOf(1700000000000L, 1650000000000L, 1600000000000L)
+            val names = listOf("First source.mp4", "Second source.mp4", "Oldest source.mp4")
+            names.forEachIndexed { index, name ->
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.DATE_TAKEN, times[index])
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "$folder/" + if (index == 1) "B" else "A")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val uri = checkNotNull(resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values))
+                testUris.add(uri)
+                resolver.openOutputStream(uri)!!.use { to -> source.inputStream().use { it.copyTo(to) } }
+            }
+            fun library() = kotlinx.coroutines.runBlocking { queryGallery(resolver) }
+            assertFalse(library().videos.any { it.uri in testUris })
+            testUris.forEach {
+                resolver.update(it, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
+            }
+            val snapshot = library()
+            assertEquals(names, snapshot.videos.filter { it.uri in testUris }.map { it.name })
+            val albums = snapshot.albums.filter { it.cover.path.startsWith(folder) }
+            assertEquals(listOf("A", "B"), albums.map { it.name })
+            assertEquals(listOf(2, 1), albums.map { it.videos.size })
+            assertEquals(testUris.first(), albums.first().cover.uri)
+            val chosen = listOf(testUris[1], testUris[2])
+            onMain { editor.acceptLibrary(chosen) }
+            waitUntil { !editor.loading }
+            assertEquals(chosen, onMain { editor.drafts.map { it.source.uri } })
+            assertTrue(onMain { editor.drafts.all { it.source.fromLibrary } })
+            waitUntil { QueueStore(app, queueFilename).read().size == chosen.size }
+            assertTrue(QueueStore(app, queueFilename).read().all { it.source.fromLibrary })
+            onMain { editor.update { it.copy(compress = false) }; editor.export() }
+            waitUntil { !editor.exporting }
+            assertEquals(List(chosen.size) { QueueState.Done }, onMain { editor.history.map { it.state } })
+        } finally {
+            (testUris + onMain { editor.history }.flatMap { it.outputs }.map { it.uri }).forEach {
+                runCatching { resolver.delete(it, null, null) }
+            }
+        }
+    }
+
     @Test fun batchFeedbackPlaysOnceForMixedAndFailedBatches() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as Application
         val first = Uri.fromFile(app.filesDir.resolve("zhendu-test-short-batch.mp4"))

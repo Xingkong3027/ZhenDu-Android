@@ -47,6 +47,7 @@ internal class QueueStore(context: Context, filename: String) {
                 .put("duration", source.duration).put("width", source.width).put("height", source.height)
                 .put("size", source.bytes).put("fps", source.fps).put("location", source.location)
                 .put("date", source.dateMs).put("dateTaken", source.dateTaken).put("origin", source.origin.toString())
+                .put("fromLibrary", source.fromLibrary)
                 .put("state", job.state.name).put("selected", job.selected)
                 .put("spec", job.spec.toJson().put("trim", job.spec.trim).put("startMs", job.spec.startMs)
                     .put("endMs", job.spec.endMs).put("throughEnd", job.spec.throughEnd))
@@ -68,7 +69,7 @@ internal class QueueStore(context: Context, filename: String) {
         val source = Source(uri, row.getString("name"), row.getLong("duration"), row.getInt("width"),
             row.getInt("height"), row.optLong("size").takeIf { it > 0 }, row.optDouble("fps", 0.0),
             row.optString("location"), row.optLong("date"), row.optBoolean("dateTaken"),
-            Uri.parse(row.optString("origin", uri.toString())))
+            Uri.parse(row.optString("origin", uri.toString())), row.optBoolean("fromLibrary"))
         val saved = row.getJSONObject("spec")
         val spec = saved.asSpec().copy(trim = saved.optBoolean("trim"), startMs = saved.optLong("startMs"),
             endMs = saved.optLong("endMs", source.duration), throughEnd = saved.optBoolean("throughEnd", true))

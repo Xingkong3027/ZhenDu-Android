@@ -1,17 +1,21 @@
 ## 简体中文
 
-- **振动反馈**默认开启，遵循系统触觉设置。手动拖动滑块越过刻度或切换开关时会轻振。整批任务结束后轻敲两下，成功或失败都计入。整批手动取消时保持静默。
-- **设置**改为独立页面。「再次导入」下拉菜单可选每次询问、添加视频或移除现有待处理视频，默认每次询问。
-- **精确截取**新增问号说明按钮。满足解码条件的短片段可直接复制原码流。开启「必要时允许重编码所选区间」，可在无法安全拼接或系统无法识别拼接结果时生成兼容成品。保留边界拼接的成品也可从历史记录预览或分享。
-- **真机验证**在 iQOO Neo9S Pro+ 上，系统媒体库将同一段仅重编码边界的 AVC3 MP4 归为音频。开启重编码选项后生成的 AVC1 MP4 可在 vivo 内置相册中显示和播放。另有 7 项单元测试和 7 项真机自动化用例通过。
+- **相册选择器**新增「自动」「系统内置」「程序内置」三种模式。自动优先使用 Android Photo Picker，设备不可用时打开帧渡内置相册。「从文件选」仍可直接使用。
+- **内置相册**按本机视频文件夹分组，显示相册封面和视频数。支持跨相册勾选、预览原文件名，以及拖动右侧手柄按日期跳转。Android 14 及以上支持仅授权所选视频。
+- **批量导入**保留内置相册选中视频的媒体库地址，避免预先复制整批文件。
+- **界面动态效果**默认开启，可在设置中关闭页面切换、选项展开和播放器控制栏的动画。「振动反馈」位于相册选择器下方。
 
-下载 `ZhenDu-Android-0.4.4-arm64.apk`，适用于 Android 10 及以上的 ARM64 设备，内置简体中文与 English。[帧渡 Windows](https://github.com/Xingkong3027/ZhenDu) · [FFmpeg 对应源码与构建说明](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)
+下载 `ZhenDu-Android-0.4.5-arm64.apk`，适用于 Android 10 及以上的 ARM64 设备，内置简体中文和 English。7 项单元测试和 4 项 vivo 真机自动化测试通过。另在约 2,400 条视频的相册中验证了首尾快滑。Android 10 尚未在实机上验证。
+
+[帧渡 Windows](https://github.com/Xingkong3027/ZhenDu) · [FFmpeg 对应源码与构建说明](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)
 
 ## English
 
-- **Haptic feedback** is on by default and respects system settings. Dragging a slider across a tick or flipping a switch gives a light tap. The entire queue gives two short taps once it finishes, including when jobs fail. A fully cancelled queue stays silent.
-- **Settings** now has its own screen. The Repeat import menu lets you ask every time, append videos, or replace pending videos. The default is to ask.
-- **Precise trim** has a help button. Short ranges that can be decoded independently may be copied directly. Allow re-encoding the selected range to handle cuts that cannot be safely spliced or splices that the system media library cannot recognize. Saved splices can also be previewed or shared from History.
-- **Device verification** on an iQOO Neo9S Pro+ found that Android indexed an AVC3 MP4 with re-encoded boundaries as audio. Re-exporting the same range with the compatibility fallback produced an AVC1 MP4 that appeared and played in vivo Gallery. Seven unit tests and seven automated device tests also passed.
+- **Gallery picker** offers Auto, System, and In-app modes. Auto opens Android Photo Picker when available and otherwise opens the in-app gallery. Choose files remains available.
+- **The in-app gallery** groups local videos by folder and shows album covers and video counts. Select across albums, see original filenames in previews, and drag the right-hand handle to jump by date. Android 14 and later support limited access to selected videos.
+- **Batch imports** from the in-app gallery retain media library links, avoiding an upfront copy of every video.
+- **Interface animations** are on by default. Settings can turn off animations for screen transitions, expanding options, and player controls. Haptic feedback appears below the Gallery picker setting.
 
-Download `ZhenDu-Android-0.4.4-arm64.apk` for ARM64 devices running Android 10 or later. English and Simplified Chinese are included. [ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu) · [Corresponding FFmpeg source and build instructions](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)
+Download `ZhenDu-Android-0.4.5-arm64.apk` for ARM64 devices running Android 10 or later. English and Simplified Chinese are included. Seven unit tests and four automated tests passed on a vivo device. Fast scrolling between the ends of a library of about 2,400 videos was also verified. Android 10 has yet to be tested on a physical device.
+
+[ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu) · [Corresponding FFmpeg source and build instructions](https://github.com/ffmpegkit-maintained/ffmpeg/blob/main/docs/CORRESPONDING-SOURCE.md)

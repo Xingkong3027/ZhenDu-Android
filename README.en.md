@@ -7,6 +7,8 @@ ZhenDu is an offline video compressor, trimmer and splitter for ARM64 devices ru
 On desktop, [ZhenDu for Windows](https://github.com/Xingkong3027/ZhenDu) supports Explorer context menus and batch processing. [Download for Windows](https://github.com/Xingkong3027/ZhenDu/releases/latest)
 
 - Pick multiple videos through the system gallery or file picker, or send videos from another app. The task screen shows pending, processing, and completed jobs.
+- The Gallery picker setting offers Auto, System and In-app. Auto uses Android Photo Picker when available and otherwise opens ZhenDu's local video browser. Browse folders, select across albums, see original filenames in previews and drag the right-hand scrollbar to jump by date. Android 14 and later also support limited access to selected videos.
+- Interface animations are on by default. Turn them off in Settings for immediate page transitions, option expansion and player control visibility.
 - Jobs export in submission order, and history shows the newest entries first. Use Cancel all in the Processing tab to stop the active job and cancel waiting jobs. Finished videos stay in the gallery.
 - Haptic feedback is on by default and respects system settings. Dragging sliders across intervals or flipping switches gives a light tick. The queue gives two short taps once it finishes with any successful or failed jobs. A fully cancelled queue stays silent.
 - When videos are already pending, importing again asks whether to append or replace them. Settings can remember either action. Replacing only affects the pending list.

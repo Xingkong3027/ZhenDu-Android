@@ -43,7 +43,7 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
     }
     val running = editor.runningJobs.size
     CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground) {
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+    Column(Modifier.fillMaxSize().screenEntrance(detail?.id ?: parts?.id ?: "tasks").background(MaterialTheme.colorScheme.background)
         .statusBarsPadding().displayCutoutPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             GlyphButton(Glyph.Back, tr("返回", "Back")) { back() }
@@ -109,7 +109,8 @@ internal fun TaskScreen(editor: VideoEditor, tab: TaskTab, changeTab: (TaskTab) 
                     Tab(tab == page, { changeTab(page) }, text = { Text(labels[page.ordinal], maxLines = 1) })
                 }
             }
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(Modifier.weight(1f).screenEntrance(tab), contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (rows.isEmpty()) item { Text(tr("这里还没有视频。", "No videos here yet.")) }
                 items(rows, key = VideoJob::id) { job ->
                     SettingsCard {

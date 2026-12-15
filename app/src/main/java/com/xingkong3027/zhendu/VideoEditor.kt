@@ -45,7 +45,7 @@ import kotlin.math.roundToLong
 
 data class Source(val uri: Uri, val name: String, val duration: Long, val width: Int, val height: Int, val bytes: Long?,
                   val fps: Double, val location: String = "", val dateMs: Long = 0, val dateTaken: Boolean = false,
-                  val origin: Uri = uri)
+                  val origin: Uri = uri, val fromLibrary: Boolean = false)
 data class Output(val uri: Uri, val name: String, val bytes: Long, val durationMs: Long, val mime: String)
 
 class VideoEditor @JvmOverloads constructor(
@@ -59,6 +59,10 @@ class VideoEditor @JvmOverloads constructor(
     var hapticsEnabled by mutableStateOf(settings.hapticsEnabled)
         private set
     var importAction by mutableStateOf(settings.importAction)
+        private set
+    var galleryPicker by mutableStateOf(settings.galleryPicker)
+        private set
+    var interfaceMotion by mutableStateOf(settings.interfaceMotion)
         private set
     var importPromptCount by mutableStateOf(0)
         private set
@@ -95,7 +99,8 @@ class VideoEditor @JvmOverloads constructor(
     private val packetProbe = PacketProbe(app, ::checkRunning)
     private val queueStore = QueueStore(app, queueFilename)
     private val snapshots = Channel<List<VideoJob>>(Channel.CONFLATED)
-    private val imports = Channel<List<Uri>>(Channel.UNLIMITED)
+    private data class ImportRequest(val uris: List<Uri>, val fromLibrary: Boolean)
+    private val imports = Channel<ImportRequest>(Channel.UNLIMITED)
     private val sourceAccess = Mutex()
     var jobs by mutableStateOf<List<VideoJob>>(emptyList())
         private set
@@ -127,12 +132,12 @@ class VideoEditor @JvmOverloads constructor(
             }
             if (restored != jobs) persist()
             if (source == null) drafts.firstOrNull()?.let { select(it.id) }
-            for (uris in imports) {
+            for ((uris, fromLibrary) in imports) {
                 loading = true
                 try {
                     val action = if (drafts.isEmpty()) ImportAction.Add else importAction
                     val resolved = if (action == ImportAction.Ask) askHowToImport(uris.size) else action
-                    if (resolved != null) importVideos(uris, replace = resolved == ImportAction.Replace)
+                    if (resolved != null) importVideos(uris, replace = resolved == ImportAction.Replace, fromLibrary)
                 } finally {
                     loading = false
                 }
@@ -168,10 +173,14 @@ class VideoEditor @JvmOverloads constructor(
         accept(listOf(uri))
     }
 
-    fun accept(uris: List<Uri>) {
+    fun accept(uris: List<Uri>) = enqueueImport(uris, fromLibrary = false)
+
+    internal fun acceptLibrary(uris: List<Uri>) = enqueueImport(uris, fromLibrary = true)
+
+    private fun enqueueImport(uris: List<Uri>, fromLibrary: Boolean) {
         if (uris.isEmpty()) return
         loading = true
-        imports.trySend(uris.distinct())
+        imports.trySend(ImportRequest(uris.distinct(), fromLibrary))
     }
 
     fun decideImport(action: ImportAction?) {
@@ -190,7 +199,7 @@ class VideoEditor @JvmOverloads constructor(
         }
     }
 
-    private suspend fun importVideos(uris: List<Uri>, replace: Boolean) {
+    private suspend fun importVideos(uris: List<Uri>, replace: Boolean, fromLibrary: Boolean) {
         importMessage = t("正在读取视频…", "Reading videos…")
         val defaults = settings.readSpec()
         var failed = 0
@@ -205,7 +214,7 @@ class VideoEditor @JvmOverloads constructor(
             if (runningJobs.any { it.source.origin == uri }) continue
             val id = UUID.randomUUID().toString()
             try {
-                val source = withContext(Dispatchers.IO) { sourceAccess.withLock { importSource(id, uri) } }
+                val source = withContext(Dispatchers.IO) { sourceAccess.withLock { importSource(id, uri, fromLibrary) } }
                 incoming += VideoJob(id, source, defaults.copy(trim = false, startMs = 0, endMs = source.duration,
                     preciseTrim = false, allowTrimReencode = false))
             } catch (cancelled: CancellationException) {
@@ -232,8 +241,9 @@ class VideoEditor @JvmOverloads constructor(
         }
     }
 
-    private fun importSource(id: String, uri: Uri): Source {
+    private fun importSource(id: String, uri: Uri, fromLibrary: Boolean): Source {
         val metadata = readSource(uri)
+        if (fromLibrary) return metadata.copy(fromLibrary = true)
         if (uri.scheme != "content" || app.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }) {
             return metadata
         }
@@ -322,6 +332,16 @@ class VideoEditor @JvmOverloads constructor(
     fun changeImportAction(action: ImportAction) {
         settings.importAction = action
         importAction = action
+    }
+
+    fun changeGalleryPicker(value: GalleryPicker) {
+        settings.galleryPicker = value
+        galleryPicker = value
+    }
+
+    fun changeInterfaceMotion(enabled: Boolean) {
+        settings.interfaceMotion = enabled
+        interfaceMotion = enabled
     }
 
     fun setRange(min: Int, max: Int) {
@@ -444,7 +464,9 @@ class VideoEditor @JvmOverloads constructor(
         if (source.uri.scheme == "file") {
             val file = source.uri.path?.let(::File)
             if (file?.parentFile == importedFiles) file.delete()
-        } else runCatching { app.contentResolver.releasePersistableUriPermission(source.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        } else if (!source.fromLibrary) {
+            runCatching { app.contentResolver.releasePersistableUriPermission(source.uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
     }
 
     suspend fun thumbnail(source: Source): Bitmap? = withContext(Dispatchers.IO) {
@@ -533,7 +555,15 @@ class VideoEditor @JvmOverloads constructor(
                     inputCancellation = signal
                     try {
                         checkRunning()
-                        checkNotNull(app.contentResolver.openAssetFileDescriptor(input.uri, "r", signal)).use { descriptor ->
+                        val descriptor = try {
+                            checkNotNull(app.contentResolver.openAssetFileDescriptor(input.uri, "r", signal))
+                        } catch (error: Exception) {
+                            checkRunning()
+                            if (input.fromLibrary) throw EditorError("无法读取相册中的源视频，请重新授权或重新选择该视频。",
+                                "Cannot read the source from the gallery. Restore access or select this video again.")
+                            throw error
+                        }
+                        descriptor.use {
                             descriptor.createInputStream().use { from ->
                                 output.outputStream().use { to ->
                                     val buffer = ByteArray(256 * 1024)

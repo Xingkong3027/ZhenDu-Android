@@ -35,7 +35,7 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
     val range = editor.crfRange
     SettingsCard {
         SwitchRow(tr("启用压缩", "Enable compression"), spec.compress, enabled) { value -> update { it.copy(compress = value) } }
-        if (spec.compress) {
+        InterfaceReveal(spec.compress) {
             Choice(tr("编码格式", "Video codec"), spec.codec, Codec.entries, Codec::title, enabled) { value ->
                 update { it.copy(codec = value) }
             }
@@ -69,8 +69,8 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
         TextButton({ advanced = !advanced }) {
             Text(if (advanced) tr("收起高级选项", "Hide advanced options") else tr("展开高级选项", "Advanced options"))
         }
-        if (advanced) {
-            if (spec.compress) {
+        InterfaceReveal(advanced) {
+            InterfaceReveal(spec.compress) {
                 TextButton({ adjustRange = true }, enabled = enabled) { Text(tr("设置 CRF 滑块范围", "CRF slider range")) }
                 val edge = spec.longEdge
                 Text(tr("长边上限", "Long edge") + " · " + when (edge) {
@@ -79,7 +79,7 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
                     else -> "$edge px"
                 })
                 IndexSlider(edges.indexOf(edge), edges.size, enabled) { i -> update { it.copy(longEdge = edges[i]) } }
-                if (edge == -1) {
+                InterfaceReveal(edge == -1) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         InlineNumber(tr("目标宽度", "Width"), spec.width.takeIf { it > 0 }?.toString().orEmpty(), source.width.toString(),
                             enabled, Modifier.weight(1f), KeyboardType.Number, ::dimension) { v -> update { it.copy(width = v?.toInt() ?: 0) } }
@@ -98,11 +98,11 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
                 IndexSlider(fpsIndex, rates.size, enabled) { i ->
                     update { it.copy(customFps = rates[i] == -1, fps = if (rates[i] == -1) 0.0 else rates[i].toDouble()) }
                 }
-                if (spec.customFps) InlineNumber(tr("目标帧率", "Target fps"), spec.fps.takeIf { it > 0 }?.let(::compact).orEmpty(),
+                InterfaceReveal(spec.customFps) { InlineNumber(tr("目标帧率", "Target fps"), spec.fps.takeIf { it > 0 }?.let(::compact).orEmpty(),
                     source.fps.takeIf { it > 0 }?.let(::compact) ?: tr("保持原始", "Original"),
                     enabled, Modifier.fillMaxWidth(), KeyboardType.Decimal, { it in 1.0..240.0 }) { v ->
                     update { it.copy(fps = v ?: 0.0) }
-                }
+                } }
                 Text(tr("色彩范围", "Color range") + " · " + when (spec.color) {
                     ColorRange.Source -> tr("保持原始", "Original")
                     ColorRange.Limited -> tr("有限范围", "Limited")
@@ -114,10 +114,10 @@ fun CompressionPage(source: Source, editor: VideoEditor, enabled: Boolean) {
             Choice(tr("音频处理", "Audio"), spec.audio, Audio.entries, { audioNames[it.ordinal] }, enabled) { value ->
                 update { it.copy(audio = value) }
             }
-            if (spec.audio == Audio.Encode) InlineNumber(tr("音频码率（kbps）", "Audio bitrate (kbps)"), spec.audioKbps.toString(),
+            InterfaceReveal(spec.audio == Audio.Encode) { InlineNumber(tr("音频码率（kbps）", "Audio bitrate (kbps)"), spec.audioKbps.toString(),
                 "128", enabled, Modifier.fillMaxWidth(), KeyboardType.Number, { it in 8.0..1536.0 && it % 1 == 0.0 }) { value ->
                 update { it.copy(audioKbps = value?.toInt() ?: 128) }
-            }
+            } }
             val containerNames = listOf(tr("自动", "Auto"), "MP4", "MKV", "WebM", "MOV", "TS", tr("复制源容器", "Same as input"))
             Choice(tr("输出容器", "Output container"), spec.container, Container.entries,
                 { containerNames[it.ordinal] }, enabled) { value -> update { it.copy(container = value) } }
@@ -151,7 +151,7 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
              update: ((ExportSpec) -> ExportSpec) -> Unit, mark: (Boolean) -> Unit) {
     SettingsCard {
         SwitchRow(tr("启用 A/B 截取", "Enable A/B trim"), spec.trim, enabled) { value -> update { it.copy(trim = value) } }
-        if (spec.trim) {
+        InterfaceReveal(spec.trim) {
             if (!spec.compress) {
                 val preciseLabel = tr("精确截取", "Precise trim")
                 val preciseHelp = tr(
@@ -160,7 +160,7 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
                 SwitchRow(preciseLabel, spec.preciseTrim, enabled, help = preciseHelp) { value ->
                     update { it.copy(preciseTrim = value) }
                 }
-                if (spec.preciseTrim) {
+                InterfaceReveal(spec.preciseTrim) {
                     SwitchRow(tr("必要时允许重编码所选区间", "Allow re-encoding the selected range when needed"),
                         spec.allowTrimReencode, enabled) { value -> update { it.copy(allowTrimReencode = value) } }
                 }
@@ -214,7 +214,7 @@ fun TrimPage(source: Source, spec: ExportSpec, enabled: Boolean, player: ExoPlay
 fun SplitPage(spec: ExportSpec, enabled: Boolean, update: ((ExportSpec) -> ExportSpec) -> Unit) {
     SettingsCard {
         SwitchRow(tr("启用分割", "Enable splitting"), spec.split, enabled) { value -> update { it.copy(split = value) } }
-        if (!spec.split) return@SettingsCard
+        InterfaceReveal(spec.split) {
         val modes = listOf(tr("按段数", "Part count"), tr("按时长", "Duration"), tr("按大小", "Target size"))
         Choice(tr("分割方式", "Split by"), spec.splitMode, SplitMode.entries, { modes[it.ordinal] }, enabled) { value ->
             update { it.copy(splitMode = value) }
@@ -239,6 +239,7 @@ fun SplitPage(spec: ExportSpec, enabled: Boolean, update: ((ExportSpec) -> Expor
         if (spec.trim) Text(tr("先截取 A/B，再按截取后的范围分割。", "Trim A/B first, then split the selected range."))
         if (!spec.compress) Text(tr("流复制受关键帧限制，实际段数和时长可能不同。", "Keyframes may change the actual number and duration of parts."),
             style = MaterialTheme.typography.bodySmall)
+        }
     }
 }
 
@@ -252,7 +253,7 @@ fun PreferencesScreen(editor: VideoEditor, close: () -> Unit) {
     var remove by remember { mutableStateOf<SavedPreset?>(null) }
     var name by rememberSaveable { mutableStateOf("") }
     val busy = editor.exporting || editor.loading
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background,
+    Surface(Modifier.fillMaxSize().screenEntrance(), color = MaterialTheme.colorScheme.background,
         contentColor = MaterialTheme.colorScheme.onBackground) {
         Column(Modifier.fillMaxSize().statusBarsPadding().displayCutoutPadding().navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -268,16 +269,21 @@ fun PreferencesScreen(editor: VideoEditor, close: () -> Unit) {
                     Choice(tr("再次导入", "Repeat import"),
                         editor.importAction, ImportAction.entries, { importLabels[it.ordinal] }, !editor.loading,
                         editor::changeImportAction)
+                    val pickers = listOf(tr("自动", "Auto"), tr("系统内置", "System"), tr("程序内置", "In-app"))
+                    Choice(tr("相册选择器", "Gallery picker"), editor.galleryPicker, GalleryPicker.entries,
+                        { pickers[it.ordinal] }, !editor.loading, editor::changeGalleryPicker)
                     SwitchRow(tr("振动反馈", "Haptic feedback"), editor.hapticsEnabled, true, feedback = false) { enabled ->
                         editor.changeHaptics(enabled)
                         if (enabled) Haptics.click(view)
                     }
+                    SwitchRow(tr("界面动态效果", "Interface animations"), editor.interfaceMotion,
+                        true, change = editor::changeInterfaceMotion)
                 }
                 SettingsCard {
                     TextButton({ presetsExpanded = !presetsExpanded }, Modifier.fillMaxWidth()) {
                         Text(if (presetsExpanded) tr("收起预设管理 ▴", "Hide presets ▴") else tr("展开预设管理 ▾", "Manage presets ▾"))
                     }
-                    if (presetsExpanded) {
+                    InterfaceReveal(presetsExpanded) {
                         TextButton({ rename = null; name = ""; nameDialog = true }, enabled = !busy) {
                             Text(tr("保存当前配置", "Save current settings"))
                         }

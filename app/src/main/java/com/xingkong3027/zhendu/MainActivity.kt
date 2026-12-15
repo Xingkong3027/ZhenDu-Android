@@ -1,6 +1,7 @@
 package com.xingkong3027.zhendu
 
 import android.content.ClipData
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
@@ -16,6 +17,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
@@ -57,6 +60,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.TrackSelectionOverride
@@ -89,7 +93,8 @@ class MainActivity : ComponentActivity() {
             val language = editor.language
             val system = androidx.compose.ui.platform.LocalConfiguration.current.locales[0].language
             val english = language == Language.English || language == Language.Auto && system != "zh"
-            CompositionLocalProvider(LocalEnglish provides english, LocalHapticsEnabled provides editor.hapticsEnabled) {
+            CompositionLocalProvider(LocalEnglish provides english, LocalHapticsEnabled provides editor.hapticsEnabled,
+                LocalInterfaceMotion provides editor.interfaceMotion) {
                 MaterialTheme(colorScheme = colors) { EditorScreen(editor) }
             }
         }
@@ -125,8 +130,27 @@ private fun EditorScreen(editor: VideoEditor) {
     val en = LocalEnglish.current
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), editor::accept)
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), editor::accept)
-    val openGallery = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
     val openFiles = { files.launch(arrayOf("video/*")) }
+    var gallery by rememberSaveable { mutableStateOf(false) }
+    var pickerUnavailable by rememberSaveable { mutableStateOf(false) }
+    val systemPickerAvailable = { ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(activity) }
+    val openSystemPicker = {
+        systemPickerAvailable() && try {
+            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+    val openGallery: () -> Unit = {
+        when (editor.galleryPicker) {
+            GalleryPicker.Auto -> if (!openSystemPicker()) gallery = true
+            GalleryPicker.System -> if (!openSystemPicker()) pickerUnavailable = true
+            GalleryPicker.BuiltIn -> gallery = true
+        }
+    }
     val source = editor.source
     val spec = editor.spec
     val editable = !editor.loading && source != null
@@ -172,8 +196,8 @@ private fun EditorScreen(editor: VideoEditor) {
         onDispose { lifecycle.removeObserver(observer); player.release() }
     }
     val previewUri = playerResult?.uri ?: source?.uri
-    val showPlayer = fullscreen || !taskScreen && !settings
-    LaunchedEffect(previewUri, showPlayer) {
+    val showPlayer = !gallery && (fullscreen || !taskScreen && !settings)
+    LaunchedEffect(previewUri, showPlayer, gallery) {
         if (playerOwner != previewUri) {
             playerOwner = previewUri
             player.pause()
@@ -182,11 +206,15 @@ private fun EditorScreen(editor: VideoEditor) {
             if (previewUri == null) player.clearMediaItems()
             else {
                 player.setMediaItem(MediaItem.fromUri(previewUri))
-                player.prepare()
+                if (!gallery) player.prepare()
                 if (playerResult != null && showPlayer) player.play()
             }
         }
         if (!showPlayer) player.pause()
+        if (gallery) player.stop()
+        else if (showPlayer && previewUri != null && player.playbackState == Player.STATE_IDLE && player.playerError == null) {
+            player.prepare()
+        }
     }
     LaunchedEffect(editor.exporting) { if (editor.exporting) player.pause() }
     DisposableEffect(editor.exporting) {
@@ -206,7 +234,7 @@ private fun EditorScreen(editor: VideoEditor) {
         playerResult = null
         activity.requestedOrientation = savedOrientation
     }
-    BackHandler(fullscreen || taskScreen || settings) {
+    BackHandler(!gallery && (fullscreen || taskScreen || settings)) {
         when {
             fullscreen -> closeFull()
             settings -> settings = false
@@ -241,6 +269,13 @@ private fun EditorScreen(editor: VideoEditor) {
         activity.startActivity(Intent.createChooser(action, choose(en, "分享视频", "Share video")))
     }
 
+    if (pickerUnavailable) {
+        AlertDialog(onDismissRequest = { pickerUnavailable = false },
+            title = { Text(tr("系统相册选择器不可用", "System photo picker unavailable")) },
+            text = { Text(tr("可从文件选，或使用帧渡内置相册。", "Choose a file or open the in-app gallery.")) },
+            confirmButton = { TextButton({ pickerUnavailable = false; openFiles() }) { Text(tr("从文件选", "Choose files")) } },
+            dismissButton = { TextButton({ pickerUnavailable = false; gallery = true }) { Text(tr("程序内置", "In-app gallery")) } })
+    }
     if (editor.importPromptCount > 0) {
         AlertDialog(
             onDismissRequest = { editor.decideImport(null) },
@@ -256,9 +291,21 @@ private fun EditorScreen(editor: VideoEditor) {
             }
         )
     }
+    if (gallery) {
+        GalleryScreen(close = { gallery = false }, importFiles = { gallery = false; openFiles() },
+            importSystem = if (systemPickerAvailable()) ({
+                if (openSystemPicker()) gallery = false else {
+                    gallery = false
+                    pickerUnavailable = true
+                }
+            }) else null,
+            confirm = { gallery = false; editor.acceptLibrary(it) })
+        return
+    }
     if (fullscreen && previewUri != null) {
         VideoPlayer(player, playerResult?.durationMs ?: source?.duration ?: 0L, spec, playerResult == null && editable,
-            true, { closeFull() }, ::mark, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout))
+            true, { closeFull() }, ::mark, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout),
+            source?.fromLibrary == true && playerResult == null)
         return
     }
     if (taskScreen) {
@@ -283,7 +330,7 @@ private fun EditorScreen(editor: VideoEditor) {
         }
     }
 
-    Scaffold(
+    Scaffold(modifier = Modifier.screenEntrance(),
         topBar = {
             Surface(color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().displayCutoutPadding().padding(horizontal = 16.dp),
@@ -371,7 +418,8 @@ private fun EditorScreen(editor: VideoEditor) {
                         .joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                 }
                 val preview: @Composable (Modifier) -> Unit = { modifier ->
-                    VideoPlayer(player, source.duration, spec, editable, false, { openFull() }, ::mark, modifier.clip(RoundedCornerShape(14.dp)))
+                    VideoPlayer(player, source.duration, spec, editable, false, { openFull() }, ::mark,
+                        modifier.clip(RoundedCornerShape(14.dp)), source.fromLibrary)
                 }
                 val tabs: @Composable () -> Unit = {
                     PrimaryTabRow(selectedTabIndex = page) {
@@ -390,11 +438,15 @@ private fun EditorScreen(editor: VideoEditor) {
                             Text(names[page])
                         }
                     }
-                    key(editor.activeId, page, settingsRevision) { when (page) {
-                        0 -> CompressionPage(source, editor, editable)
-                        1 -> TrimPage(source, spec, editable, player, editor::update, ::mark)
-                        2 -> SplitPage(spec, editable, editor::update)
-                    } }
+                    key(editor.activeId, page, settingsRevision) {
+                        Column(Modifier.screenEntrance(page)) {
+                            when (page) {
+                                0 -> CompressionPage(source, editor, editable)
+                                1 -> TrimPage(source, spec, editable, player, editor::update, ::mark)
+                                2 -> SplitPage(spec, editable, editor::update)
+                            }
+                        }
+                    }
                 }
                 if (wide) {
                     Row(Modifier.fillMaxSize().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -428,8 +480,9 @@ private fun EditorScreen(editor: VideoEditor) {
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, canMark: Boolean,
-                        fullscreen: Boolean, toggleFull: () -> Unit, mark: (Boolean) -> Unit, modifier: Modifier) {
+internal fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, canMark: Boolean,
+                         fullscreen: Boolean, toggleFull: (() -> Unit)?, mark: (Boolean) -> Unit, modifier: Modifier,
+                         fromLibrary: Boolean = false) {
     var current by remember(player) { mutableLongStateOf(0L) }
     var playing by remember(player) { mutableStateOf(player.isPlaying) }
     var show by remember { mutableStateOf(true) }
@@ -437,6 +490,7 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
     var controlsHeight by remember { mutableIntStateOf(0) }
     var normalSpeed by remember(player) { mutableStateOf<PlaybackParameters?>(null) }
     var tracks by remember(player) { mutableStateOf(player.currentTracks) }
+    var failed by remember(player) { mutableStateOf(player.playerError != null) }
     val endBoost = {
         normalSpeed?.let {
             normalSpeed = null
@@ -448,6 +502,7 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
         val listener = object : Player.Listener {
             override fun onTracksChanged(value: Tracks) { tracks = value }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onPlayerErrorChanged(error: PlaybackException?) { failed = error != null }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { endBoost() }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (!playWhenReady) endBoost()
@@ -523,8 +578,15 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
             shape = RoundedCornerShape(16.dp), color = Color(0xC8000000), contentColor = Color.White) {
             Text("2×", Modifier.padding(horizontal = 12.dp, vertical = 5.dp))
         }
+        if (failed && fromLibrary) Surface(Modifier.align(Alignment.Center).padding(16.dp),
+            shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+            Text(tr("无法预览此视频。请检查相册授权和源文件，或重新选择。",
+                "Cannot preview this video. Check gallery access and the source, or select it again."), Modifier.padding(12.dp))
+        }
+        val motion = LocalInterfaceMotion.current
         AnimatedVisibility(visible = controlsVisible, modifier = Modifier.align(Alignment.BottomCenter),
-            enter = fadeIn(tween(130)), exit = fadeOut(tween(170))) {
+            enter = if (motion) fadeIn(tween(130)) else EnterTransition.None,
+            exit = if (motion) fadeOut(tween(170)) else ExitTransition.None) {
             Column(Modifier.fillMaxWidth().onSizeChanged { controlsHeight = it.height }
                 .background(Color(0xC8000000)).padding(horizontal = 6.dp)) {
                 if (spec.trim && canMark) Text(
@@ -564,9 +626,11 @@ private fun VideoPlayer(player: ExoPlayer, duration: Long, spec: ExportSpec, can
                             if (captionsOn) tr("隐藏字幕", "Hide subtitles") else tr("显示字幕", "Show subtitles"),
                             Color.White, action = toggleCaptions)
                     }
-                    GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
-                        if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"),
-                        Color.White, action = toggleFull)
+                    if (toggleFull != null) {
+                        GlyphButton(if (fullscreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
+                            if (fullscreen) tr("退出全屏", "Exit fullscreen") else tr("全屏", "Fullscreen"),
+                            Color.White, action = toggleFull)
+                    }
                 }
             }
         }
