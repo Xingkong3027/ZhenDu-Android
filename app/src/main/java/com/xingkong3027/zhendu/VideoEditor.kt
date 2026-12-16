@@ -54,6 +54,22 @@ class VideoEditor @JvmOverloads constructor(
     private val completionFeedback: (Application) -> Unit = Haptics::success
 ) : AndroidViewModel(app) {
     val settings = EditorSettings(app)
+    private val catalog = lazy { GalleryCatalog(app) }
+    internal val galleryCatalog by catalog
+    internal val galleryThumbnails by lazy { GalleryThumbnails(app, viewModelScope) }
+
+    internal fun prepareGallery() {
+        val access = galleryAccess(app)
+        if (access == GalleryAccess.All) viewModelScope.launch {
+            try {
+                galleryCatalog.read(access)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.d("ZhenDu", "Could not preload gallery", error)
+            }
+        }
+    }
     var language by mutableStateOf(settings.language)
         private set
     var hapticsEnabled by mutableStateOf(settings.hapticsEnabled)
@@ -979,6 +995,7 @@ class VideoEditor @JvmOverloads constructor(
     }
 
     override fun onCleared() {
+        if (catalog.isInitialized()) galleryCatalog.close()
         stopRequested.set(true)
         stopEncoding()
     }

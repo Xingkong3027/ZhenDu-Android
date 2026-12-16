@@ -68,7 +68,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
-import java.util.Locale
 import kotlin.math.roundToLong
 
 private val colors = darkColorScheme(
@@ -134,6 +133,13 @@ private fun EditorScreen(editor: VideoEditor) {
     var gallery by rememberSaveable { mutableStateOf(false) }
     var pickerUnavailable by rememberSaveable { mutableStateOf(false) }
     val systemPickerAvailable = { ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(activity) }
+    LaunchedEffect(editor.galleryPicker) {
+        if (editor.galleryPicker == GalleryPicker.BuiltIn ||
+            editor.galleryPicker == GalleryPicker.Auto && !systemPickerAvailable()) {
+            delay(350)
+            editor.prepareGallery()
+        }
+    }
     val openSystemPicker = {
         systemPickerAvailable() && try {
             picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
@@ -292,7 +298,7 @@ private fun EditorScreen(editor: VideoEditor) {
         )
     }
     if (gallery) {
-        GalleryScreen(close = { gallery = false }, importFiles = { gallery = false; openFiles() },
+        GalleryScreen(editor, close = { gallery = false }, importFiles = { gallery = false; openFiles() },
             importSystem = if (systemPickerAvailable()) ({
                 if (openSystemPicker()) gallery = false else {
                     gallery = false
@@ -657,7 +663,10 @@ private fun ExportBar(editor: VideoEditor, editable: Boolean, submit: () -> Unit
 }
 
 fun clock(millis: Long): String {
-    val seconds = millis.coerceAtLeast(0) / 1000
-    return if (seconds >= 3600) String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
-    else String.format(Locale.ROOT, "%02d:%02d.%d", seconds / 60, seconds % 60, millis.coerceAtLeast(0) / 100 % 10)
+    val elapsed = millis.coerceAtLeast(0)
+    val seconds = elapsed / 1000
+    val minutes = (seconds / 60 % 60).toString().padStart(2, '0')
+    val remainder = (seconds % 60).toString().padStart(2, '0')
+    return if (seconds >= 3600) "${seconds / 3600}:$minutes:$remainder"
+    else "$minutes:$remainder.${elapsed / 100 % 10}"
 }

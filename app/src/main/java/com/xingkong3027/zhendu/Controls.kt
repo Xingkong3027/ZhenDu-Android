@@ -76,11 +76,18 @@ fun ControlIcon(glyph: Glyph, ink: Color = LocalContentColor.current) {
                         line(9f, y, 20f, y)
                     }
                 }
-                Glyph.Back -> {
-                    line(5f, 12f, 20f, 12f)
-                    line(5f, 12f, 12f, 5f)
-                    line(5f, 12f, 12f, 19f)
-                }
+                Glyph.Back -> drawPath(Path().apply {
+                    moveTo(4 * u, 12 * u)
+                    lineTo(11.8f * u, 4.2f * u)
+                    lineTo(13.25f * u, 5.65f * u)
+                    lineTo(7.9f * u, 11 * u)
+                    lineTo(20 * u, 11 * u)
+                    lineTo(20 * u, 13 * u)
+                    lineTo(7.9f * u, 13 * u)
+                    lineTo(13.25f * u, 18.35f * u)
+                    lineTo(11.8f * u, 19.8f * u)
+                    close()
+                }, ink)
                 Glyph.Share -> {
                     line(7f, 12f, 17f, 6f)
                     line(7f, 12f, 17f, 18f)
