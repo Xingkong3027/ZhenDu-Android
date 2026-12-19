@@ -244,7 +244,7 @@ private fun GalleryAlbumRow(name: String, path: String, videos: List<GalleryVide
 @Composable
 private fun GalleryGrid(videos: List<GalleryVideo>, selection: Map<String, Int>, thumbnails: GalleryThumbnails,
                         toggle: (GalleryVideo, Boolean) -> Unit, preview: (GalleryVideo) -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = 5.dp)) {
         val columns = (maxWidth.value / 106).toInt().coerceIn(3, 8)
         val cellWidth = (maxWidth - 16.dp - 4.dp * (columns - 1)) / columns
         val pixels = with(LocalDensity.current) { cellWidth.roundToPx().coerceAtLeast(1) }
@@ -252,7 +252,7 @@ private fun GalleryGrid(videos: List<GalleryVideo>, selection: Map<String, Int>,
         var index by rememberSaveable { mutableIntStateOf(0) }
         var offset by rememberSaveable { mutableIntStateOf(0) }
         var atEnd by remember { mutableStateOf(false) }
-        var dragFraction by remember { mutableStateOf<Float?>(null) }
+        var dragFraction by remember(columns, pixels) { mutableStateOf<Float?>(null) }
         val colors = MaterialTheme.colorScheme
         val palette = GalleryPalette(colors.surfaceContainer.toArgb(), colors.onSurface.toArgb(),
             colors.primary.toArgb(), colors.onPrimary.toArgb())
@@ -282,7 +282,8 @@ private fun GalleryGrid(videos: List<GalleryVideo>, selection: Map<String, Int>,
         if (videos.size > columns * 3) GalleryScrubber(videos, columns,
             { if (atEnd) 1f else ((index / columns).toFloat() / (videos.lastIndex / columns)).coerceIn(0f, 1f) },
             { dragFraction },
-            Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = 26.dp, top = 8.dp, bottom = 8.dp))
+            Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(end = GalleryHandle.end.dp,
+                top = GalleryHandle.inset.dp, bottom = GalleryHandle.inset.dp))
     }
 }
 
@@ -298,7 +299,7 @@ private fun GalleryScrubber(videos: List<GalleryVideo>, columns: Int, currentFra
     val dragPosition by rememberUpdatedState(dragFraction)
     val dragging by remember { derivedStateOf { dragPosition() != null } }
     BoxWithConstraints(modifier) {
-        val travel = (maxHeight - 48.dp).coerceAtLeast(1.dp)
+        val travel = (maxHeight - GalleryHandle.height.dp).coerceAtLeast(1.dp)
         val handleOffset: androidx.compose.ui.unit.Density.() -> IntOffset = {
             val position = dragPosition() ?: positionSource()
             IntOffset(0, (travel * position).roundToPx())
@@ -319,7 +320,7 @@ private fun GalleryScrubber(videos: List<GalleryVideo>, columns: Int, currentFra
                     Text(date, Modifier.padding(horizontal = 10.dp, vertical = 6.dp), maxLines = 1)
                 }
             }
-            Box(Modifier.width(24.dp).height(48.dp).semantics { contentDescription = label },
+            Box(Modifier.size(GalleryHandle.width.dp, GalleryHandle.height.dp).semantics { contentDescription = label },
                 contentAlignment = Alignment.CenterEnd) {
                 Box(Modifier.width(if (dragging) 12.dp else 6.dp).height(38.dp).clip(CircleShape)
                     .background(if (dragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline))

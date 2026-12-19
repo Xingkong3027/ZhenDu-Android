@@ -26,7 +26,7 @@ class GalleryScrubDeviceTest {
             instrument.runOnMainSync {
                 val grid = GalleryGridView(context, 3, 180, GalleryThumbnails(context, scope), scope)
                 var thumb: Float? = null
-                grid.onScrub = { if (it != null) thumb = it }
+                grid.onScrub = { thumb = it }
                 grid.show(videos, emptyMap(), GalleryPalette(0, -1, -1, 0), "Select", "Video", false, { _, _ -> }, {})
                 val width = 1000
                 val height = 1200
@@ -40,7 +40,7 @@ class GalleryScrubDeviceTest {
                 val top = (8 * density).toInt()
                 val thumbHalf = (24 * density).toInt()
                 val travel = height - 2 * top - 2 * thumbHalf
-                val x = width - 36 * density
+                val x = width - 6 * density
                 fun drag(from: Float, to: Float): Int {
                     val started = SystemClock.uptimeMillis()
                     fun send(action: Int, fraction: Float) {
@@ -54,9 +54,16 @@ class GalleryScrubDeviceTest {
                     send(MotionEvent.ACTION_UP, to)
                     assertEquals(to, checkNotNull(thumb), .025f)
                     layout()
+                    assertTrue("Handle must settle with the grid", thumb == null)
                     return (grid.layoutManager as GridLayoutManager).findFirstVisibleItemPosition()
                 }
                 val first = drag(0f, .25f)
+                repeat(12) {
+                    grid.requestLayout()
+                    layout()
+                    val manager = grid.layoutManager as GridLayoutManager
+                    assertEquals("Relayout #$it moved a stationary grid", first, manager.findFirstVisibleItemPosition())
+                }
                 val second = drag(.25f, .6f)
                 val third = drag(.6f, 1f)
                 assertTrue(first > 0 && first < second && second < third)

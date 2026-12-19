@@ -9,6 +9,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -18,15 +19,24 @@ import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.view.doOnNextLayout
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal data class GalleryPalette(val placeholder: Int, val foreground: Int, val selected: Int, val selectedInk: Int)
+
+internal object GalleryHandle {
+    const val end = 3
+    const val width = 24
+    const val height = 48
+    const val inset = 8
+}
 
 internal class GalleryGridView(
     context: Context,
@@ -53,24 +63,21 @@ internal class GalleryGridView(
     private var activePointer = -1
     private var grabOffset = 0f
     private var scrubFraction = 0f
-    private val trackTop get() = dp(8)
-    private val thumbHeight get() = dp(48)
+    private val trackTop get() = dp(GalleryHandle.inset)
+    private val thumbHeight get() = dp(GalleryHandle.height)
+    private val touchLeft get() = width - dp(GalleryHandle.end) - dp(GalleryHandle.width)
     private val travel get() = (height - 2 * trackTop - thumbHeight).coerceAtLeast(1)
     private var pendingJump = NO_POSITION
+    private var lastJumpAt = 0L
     private val applyJump = Runnable {
         val index = pendingJump
         pendingJump = NO_POSITION
-        if (index in videos.indices) grid.scrollToPositionWithOffset(index, 0)
-    }
-    private var scrubbing: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            if (value) {
-                stopScroll()
-                cancelPrefetch()
-            } else updatePosition()
+        if (index in videos.indices) {
+            lastJumpAt = SystemClock.uptimeMillis()
+            grid.scrollToPositionWithOffset(index, 0)
         }
+    }
+    private var scrubbing = false
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -78,7 +85,9 @@ internal class GalleryGridView(
         setHasFixedSize(true)
         itemAnimator = null
         clipToPadding = true
-        setPadding(dp(8), dp(5), dp(8), 0)
+        // With top padding GridLayoutManager 1.3 can re-anchor to the fully clipped
+        // preceding row on every thumbnail relayout. Keep the top inset outside.
+        setPadding(dp(8), 0, dp(8), 0)
         addItemDecoration(object : ItemDecoration() {
             override fun getItemOffsets(outRect: Rect, view: View, parent: RecyclerView, state: State) {
                 val column = (view.layoutParams as GridLayoutManager.LayoutParams).spanIndex
@@ -93,6 +102,13 @@ internal class GalleryGridView(
                 updatePosition()
             }
         })
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        // A date jump can replace every visible row at once, including two partial rows.
+        val rows = h / (tilePixels + dp(4)) + 2
+        recycledViewPool.setMaxRecycledViews(0, columns * rows)
     }
 
     fun show(
@@ -133,20 +149,29 @@ internal class GalleryGridView(
         grid.scrollToPositionWithOffset(index, offset)
     }
 
-    fun scrubTo(index: Int) {
-        if (pendingJump == NO_POSITION) postOnAnimation(applyJump)
+    private fun scrubTo(index: Int) {
+        if (pendingJump == NO_POSITION) {
+            // The thumb and date follow every move. During full-screen jumps sample
+            // the latest grid target, leaving time for its covers to actually appear.
+            val distance = abs(index - grid.findFirstVisibleItemPosition())
+            val wait = if (distance >= childCount) lastJumpAt + 64 - SystemClock.uptimeMillis() else 0L
+            if (wait > 0) postOnAnimationDelayed(applyJump, wait) else postOnAnimation(applyJump)
+        }
         pendingJump = index
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN && videos.size > columns * 3) {
-            val current = thumbPosition()
+            val current = if (scrubbing) scrubFraction else thumbPosition()
             val top = trackTop + current * travel
-            if (event.x >= width - dp(51) && event.y in top..(top + thumbHeight)) {
+            if (event.x >= touchLeft && event.y in top..(top + thumbHeight)) {
                 activePointer = event.getPointerId(0)
                 grabOffset = event.y - top
                 parent?.requestDisallowInterceptTouchEvent(true)
                 scrubbing = true
+                stopScroll()
+                cancelPrefetch()
+                lastJumpAt = 0
                 scrubFraction = current
                 onScrub(current)
                 return true
@@ -181,10 +206,17 @@ internal class GalleryGridView(
         activePointer = -1
         removeCallbacks(applyJump)
         applyJump.run()
-        scrubbing = false
         parent?.requestDisallowInterceptTouchEvent(false)
-        // Keep the handle at the finger's last position until the requested row is laid out.
-        postOnAnimation { if (!scrubbing) onScrub(null) }
+        // A scroll request takes effect in layout, after the next animation callback.
+        // Until then the old row must not move the handle or its gesture exclusion back.
+        if (isLayoutRequested) doOnNextLayout { settleScrub() } else settleScrub()
+    }
+
+    private fun settleScrub() {
+        if (!scrubbing || activePointer != -1) return
+        scrubbing = false
+        updatePosition()
+        onScrub(null)
     }
 
     private fun thumbPosition(): Float {
@@ -197,7 +229,7 @@ internal class GalleryGridView(
         if (Build.VERSION.SDK_INT >= 29) {
             val top = trackTop + (fraction * travel).roundToInt()
             systemGestureExclusionRects = if (videos.size > columns * 3)
-                listOf(Rect(width - dp(51), top, width - dp(25), top + thumbHeight)) else emptyList()
+                listOf(Rect(touchLeft, top, width, top + thumbHeight)) else emptyList()
         }
     }
 
@@ -226,6 +258,8 @@ internal class GalleryGridView(
     }
 
     fun release() {
+        scrubbing = false
+        activePointer = -1
         cancelPrefetch()
         removeCallbacks(applyJump)
         onPositionChanged = { _, _, _ -> }
@@ -273,6 +307,10 @@ internal class GalleryGridView(
             }
         }
         private val duration = TextView(context)
+        private val durationBackground = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(5).toFloat()
+        }
+        private var appliedPalette: GalleryPalette? = null
         private var hasCover = false
         private val checkbox = object : CheckBox(context) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -321,6 +359,7 @@ internal class GalleryGridView(
             duration.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             duration.textSize = 11f
             duration.includeFontPadding = false
+            duration.background = durationBackground
             duration.setPadding(dp(4), dp(1), dp(4), dp(1))
             val durationParams = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.LEFT)
             durationParams.setMargins(dp(4), 0, 0, dp(4))
@@ -348,15 +387,14 @@ internal class GalleryGridView(
         fun bindVisuals() {
             val entry = video ?: return
             val name = entry.name.ifBlank { videoLabel }
-            val length = if (entry.duration > 0) clock(entry.duration) else "—"
-            cover.setBackgroundColor(palette.placeholder)
             cover.contentDescription = name
             checkbox.contentDescription = "$selectLabel $name"
-            duration.text = length
-            duration.setTextColor(palette.foreground)
-            duration.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(5).toFloat()
-                setColor((palette.placeholder and 0x00ffffff) or 0xd9000000.toInt())
+            duration.text = if (entry.duration > 0) clock(entry.duration) else "—"
+            if (appliedPalette != palette) {
+                appliedPalette = palette
+                cover.setBackgroundColor(palette.placeholder)
+                duration.setTextColor(palette.foreground)
+                durationBackground.setColor((palette.placeholder and 0x00ffffff) or 0xd9000000.toInt())
             }
             bindSelection()
             if (itemView.isAttachedToWindow) load()
